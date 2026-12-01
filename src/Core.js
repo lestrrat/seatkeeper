@@ -311,6 +311,206 @@ var SeatCore = (function () {
     return null;
   }
 
+  // ====
+  // Ordering, ingestion, promotion
+  // ====
+
+  function copy(obj) {
+    var out = {};
+    for (var k in obj) {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k];
+    }
+    return out;
+  }
+
+  function resetNotify(r, kind) {
+    r.notifyKind = kind;
+    r.notifyStatus = NOTIFY_STATUS.PENDING;
+    r.notifyAttempts = 0;
+    r.notifyError = '';
+    r.notifyClaimedMs = null;
+    r.notifyLastAttemptMs = null;
+  }
+
+  function submissionId(x) {
+    return x.responseId !== undefined && x.responseId !== null ? x.responseId : x.reservationId;
+  }
+
+  function compareSubmissions(a, b) {
+    if (a.submittedMs < b.submittedMs) return -1;
+    if (a.submittedMs > b.submittedMs) return 1;
+    var ia = submissionId(a);
+    var ib = submissionId(b);
+    if (ia < ib) return -1;
+    if (ia > ib) return 1;
+    return 0;
+  }
+
+  function isOccupying(status) {
+    return status === STATUS.CONFIRMED || status === STATUS.CHECKED_IN;
+  }
+
+  function isActive(status) {
+    return status === STATUS.CONFIRMED || status === STATUS.WAITLISTED || status === STATUS.CHECKED_IN;
+  }
+
+  function occupiedCount(reservations) {
+    var n = 0;
+    for (var i = 0; i < reservations.length; i++) {
+      if (isOccupying(reservations[i].status)) n++;
+    }
+    return n;
+  }
+
+  function addDirty(dirtyIds, id) {
+    if (dirtyIds.indexOf(id) === -1) dirtyIds.push(id);
+  }
+
+  // Promotes in place on `list` (a working copy owned by the caller). Replaces promoted elements with copies.
+  function promoteInPlace(list, capacity, nowMs, dirtyIds, events) {
+    var occupied = occupiedCount(list);
+    while (occupied < capacity) {
+      var best = -1;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].status !== STATUS.WAITLISTED) continue;
+        if (best === -1 || compareSubmissions(list[i], list[best]) < 0) best = i;
+      }
+      if (best === -1) break;
+      var r = copy(list[best]);
+      r.status = STATUS.CONFIRMED;
+      r.confirmedMs = nowMs;
+      resetNotify(r, NOTIFY_KIND.PROMOTED);
+      list[best] = r;
+      occupied++;
+      addDirty(dirtyIds, r.reservationId);
+      events.push({ action: 'PROMOTE', reservationId: r.reservationId, detail: '' });
+    }
+  }
+
+  function promoteWaitlist(reservations, capacity, nowMs) {
+    var list = reservations.slice();
+    var dirtyIds = [];
+    var events = [];
+    promoteInPlace(list, capacity, nowMs, dirtyIds, events);
+    return { reservations: list, dirtyIds: dirtyIds, events: events };
+  }
+
+  function ledgerIdSet(ledger) {
+    var ids = {};
+    for (var i = 0; i < (ledger || []).length; i++) ids[ledger[i].responseId] = true;
+    return ids;
+  }
+
+  function selectReadyResponses(responses, ledger, cutoffMs) {
+    var done = ledgerIdSet(ledger);
+    var out = [];
+    for (var i = 0; i < responses.length; i++) {
+      var r = responses[i];
+      if (done[r.responseId] === true) continue;
+      if (r.submittedMs > cutoffMs) continue;
+      out.push(r);
+    }
+    return out.sort(compareSubmissions);
+  }
+
+  function newReservation(response, email, status, nowMs) {
+    var r = {
+      reservationId: response.responseId,
+      email: email,
+      name: cellText(response.name).slice(0, LIMITS.NAME_MAX_LEN),
+      status: status,
+      submittedMs: response.submittedMs,
+      createdMs: nowMs,
+      confirmedMs: status === STATUS.CONFIRMED ? nowMs : null,
+      cancelledMs: null,
+      cancelledBy: '',
+      checkedInMs: null,
+      checkedInBy: '',
+      notifyKind: '',
+      notifyStatus: '',
+      notifyAttempts: 0,
+      notifyClaimedMs: null,
+      notifyLastAttemptMs: null,
+      notifyError: ''
+    };
+    resetNotify(r, status);
+    return r;
+  }
+
+  function ingestResponses(state, responses, nowMs) {
+    var promoted = promoteWaitlist(state.reservations, state.capacity, nowMs);
+    var list = promoted.reservations;
+    var dirtyIds = promoted.dirtyIds.slice();
+    var events = promoted.events.slice();
+    var ledgerEntries = [];
+
+    var maxLedgerMs = -Infinity;
+    for (var i = 0; i < (state.ledger || []).length; i++) {
+      if (state.ledger[i].submittedMs > maxLedgerMs) maxLedgerMs = state.ledger[i].submittedMs;
+    }
+    var seen = ledgerIdSet(state.ledger);
+    var ordered = responses.slice().sort(compareSubmissions);
+
+    for (var j = 0; j < ordered.length; j++) {
+      var resp = ordered[j];
+      if (seen[resp.responseId] === true) continue;
+      seen[resp.responseId] = true;
+
+      var email = normalizeEmail(resp.email);
+      var entry = {
+        responseId: resp.responseId,
+        submittedMs: resp.submittedMs,
+        email: email,
+        name: cellText(resp.name).slice(0, LIMITS.NAME_MAX_LEN),
+        processedMs: nowMs,
+        outcome: '',
+        reservationId: '',
+        note: ''
+      };
+
+      if (email === '') {
+        entry.outcome = OUTCOME.REJECTED;
+        entry.note = 'missing email';
+      } else {
+        var existing = null;
+        var activeSameEmail = null;
+        for (var k = 0; k < list.length; k++) {
+          if (list[k].reservationId === resp.responseId) existing = list[k];
+          if (activeSameEmail === null && list[k].email === email && isActive(list[k].status)) {
+            activeSameEmail = list[k];
+          }
+        }
+        if (existing !== null) {
+          entry.outcome = OUTCOME.CREATED;
+          entry.reservationId = existing.reservationId;
+          entry.note = 'RECOVERED';
+        } else if (activeSameEmail !== null) {
+          entry.outcome = OUTCOME.DUPLICATE;
+          entry.reservationId = activeSameEmail.reservationId;
+        } else {
+          var status = occupiedCount(list) < state.capacity ? STATUS.CONFIRMED : STATUS.WAITLISTED;
+          var created = newReservation(resp, email, status, nowMs);
+          list.push(created);
+          addDirty(dirtyIds, created.reservationId);
+          entry.outcome = OUTCOME.CREATED;
+          entry.reservationId = created.reservationId;
+        }
+      }
+
+      if (resp.submittedMs < maxLedgerMs) {
+        entry.note = entry.note ? entry.note + '; LATE' : 'LATE';
+        events.push({
+          action: 'LATE_ORDER',
+          reservationId: entry.reservationId,
+          detail: 'response ' + resp.responseId
+        });
+      }
+      ledgerEntries.push(entry);
+    }
+
+    return { reservations: list, dirtyIds: dirtyIds, ledgerEntries: ledgerEntries, events: events };
+  }
+
   return {
     STATUS: STATUS,
     NOTIFY_KIND: NOTIFY_KIND,
@@ -329,7 +529,12 @@ var SeatCore = (function () {
     columnRuns: columnRuns,
     parseConfig: parseConfig,
     parseStaff: parseStaff,
-    resolveRole: resolveRole
+    resolveRole: resolveRole,
+    compareSubmissions: compareSubmissions,
+    occupiedCount: occupiedCount,
+    promoteWaitlist: promoteWaitlist,
+    selectReadyResponses: selectReadyResponses,
+    ingestResponses: ingestResponses
   };
 })();
 
