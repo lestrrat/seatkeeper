@@ -86,6 +86,9 @@ function createFakeEnv(opts) {
     lock: { held: false, busy: false, busyQueue: [], attempts: [], holds: [], unflushed: 0 },
     triggers: [],
     nextTriggerId: 1,
+    nextItemId: 5001,
+    nextFormId: 1,
+    formCreateHidden: [],
     htmlOutputs: [],
     htmlFiles: options.htmlFiles || {},
     ui: { alerts: [], responses: [], menus: [] },
@@ -239,7 +242,66 @@ function createFakeEnv(opts) {
         model.frozenRows = n;
         return this;
       },
+      getMaxRows: () => (checkSheetsUp(), Math.max(model.maxRows || 1000, model.data.length)),
+      getProtections(type) {
+        checkSheetsUp();
+        return model.protections.filter((p) => p.type === type).map((p) => makeProtection(p));
+      },
+      protect() {
+        checkSheetsUp();
+        const p = { type: 'SHEET', warningOnly: false };
+        model.protections.push(p);
+        return makeProtection(p);
+      },
+      getConditionalFormatRules: () => (checkSheetsUp(), model.conditionalRules.map(makeConditionalRule)),
+      setConditionalFormatRules(rules) {
+        checkSheetsUp();
+        model.conditionalRules = rules.map((r) => r.__model);
+        return this;
+      },
     });
+  }
+
+  function makeProtection(p) {
+    const api = fakeObject('Protection', {
+      setWarningOnly(v) {
+        p.warningOnly = v;
+        return api;
+      },
+    });
+    return api;
+  }
+
+  function makeConditionalRule(m) {
+    return fakeObject('ConditionalFormatRule', {
+      __model: m,
+      getBooleanCondition: () => fakeObject('BooleanCondition', {
+        getCriteriaType: () => m.criteria,
+        getCriteriaValues: () => m.values.slice(),
+      }),
+    });
+  }
+
+  function newConditionalFormatRule() {
+    const m = { criteria: null, values: [], background: null, ranges: [] };
+    const builder = fakeObject('ConditionalFormatRuleBuilder', {
+      whenTextEqualTo(v) {
+        m.criteria = 'TEXT_EQUAL_TO';
+        m.values = [v];
+        return builder;
+      },
+      setBackground(color) {
+        m.background = color;
+        return builder;
+      },
+      setRanges(ranges) {
+        m.ranges = ranges.map((r) => ({ row: r.getRow(), col: r.getColumn(), numRows: r.getNumRows(),
+          numCols: r.getNumColumns() }));
+        return builder;
+      },
+      build: () => makeConditionalRule(m),
+    });
+    return builder;
   }
 
   function makeSpreadsheet(ssModel) {
@@ -335,6 +397,9 @@ function createFakeEnv(opts) {
       state.writeLog.push({ type: 'flush' });
     },
     getUi: () => (checkSheetsUp(), ui),
+    ProtectionType: Object.freeze({ SHEET: 'SHEET', RANGE: 'RANGE' }),
+    BooleanCriteria: Object.freeze({ TEXT_EQUAL_TO: 'TEXT_EQUAL_TO' }),
+    newConditionalFormatRule: () => (checkSheetsUp(), newConditionalFormatRule()),
   });
 
   function makeItem(form, item) {
@@ -359,8 +424,13 @@ function createFakeEnv(opts) {
     });
   }
 
+  // Form setters record their argument in form.settings under the setter name.
+  const FORM_SETTERS = ['setTitle', 'setDescription', 'setRequireLogin', 'setEmailCollectionType', 'setCollectEmail',
+    'setAllowResponseEdits', 'setLimitOneResponsePerUser', 'setShowLinkToRespondAgain', 'setPublishingSummary',
+    'setConfirmationMessage'];
+
   function makeForm(form) {
-    return fakeObject('Form', {
+    const api = {
       getId: () => form.id,
       getItems: () => form.items.map((i) => makeItem(form, i)),
       getResponses() {
@@ -368,7 +438,36 @@ function createFakeEnv(opts) {
         if (typeof state.onGetResponses === 'function') state.onGetResponses();
         return snapshot;
       },
-    }, form.hidden);
+      addTextItem() {
+        const item = { id: state.nextItemId++, title: '', type: 'TEXT', required: false };
+        form.items.push(item);
+        const itemApi = fakeObject('TextItem', {
+          getId: () => item.id,
+          setTitle(t) {
+            item.title = t;
+            return itemApi;
+          },
+          setRequired(v) {
+            item.required = v;
+            return itemApi;
+          },
+        });
+        return itemApi;
+      },
+      getPublishedUrl: () => 'https://forms.example.com/' + form.id + '/viewform',
+      shortenFormUrl(url) {
+        if (url !== 'https://forms.example.com/' + form.id + '/viewform') throw new Error('fake: unexpected URL');
+        return 'https://forms.example.com/s/' + form.id;
+      },
+    };
+    for (const name of FORM_SETTERS) {
+      api[name] = function (v) {
+        form.settings[name] = v;
+        return proxy;
+      };
+    }
+    const proxy = fakeObject('Form', api, form.hidden);
+    return proxy;
   }
 
   function ensureForm(id) {
@@ -379,9 +478,17 @@ function createFakeEnv(opts) {
   }
 
   const FormApp = fakeObject('FormApp', {
+    EmailCollectionType: Object.freeze({ DO_NOT_COLLECT: 'DO_NOT_COLLECT', VERIFIED: 'VERIFIED',
+      RESPONDER_INPUT: 'RESPONDER_INPUT' }),
     openById(id) {
       if (!state.forms[id]) throw new Error('fake: no form with id ' + id);
       return makeForm(state.forms[id]);
+    },
+    create(title) {
+      const form = ensureForm('created-form-' + state.nextFormId++);
+      form.createdTitle = title;
+      form.hidden = (state.formCreateHidden || []).slice();
+      return makeForm(form);
     },
   });
 
@@ -535,8 +642,33 @@ function createFakeEnv(opts) {
     });
   }
 
+  function triggerCreator(spec) {
+    return fakeObject('TriggerBuilder', {
+      create: () => makeTrigger(state.addTrigger(spec)),
+    });
+  }
+
   const ScriptApp = fakeObject('ScriptApp', {
+    // Like Apps Script: only the current (effective) user's triggers for this project.
     getProjectTriggers: () => state.triggers.filter((t) => t.owner === state.effectiveEmail).map(makeTrigger),
+    deleteTrigger(trigger) {
+      const uid = trigger.getUniqueId();
+      state.triggers = state.triggers.filter((t) => t.uid !== uid);
+    },
+    newTrigger(handler) {
+      return fakeObject('TriggerBuilder', {
+        forForm(key) {
+          return fakeObject('FormTriggerBuilder', {
+            onFormSubmit: () => triggerCreator({ handler, type: 'FORM_SUBMIT', sourceId: String(key) }),
+          });
+        },
+        timeBased() {
+          return fakeObject('ClockTriggerBuilder', {
+            everyMinutes: (n) => triggerCreator({ handler, type: 'CLOCK', everyMinutes: n }),
+          });
+        },
+      });
+    },
   });
 
   function logLine(...args) {
