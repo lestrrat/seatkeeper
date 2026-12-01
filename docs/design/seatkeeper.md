@@ -932,8 +932,9 @@ Both are under the 6 h quota. Without the throttle and the 2 s wait, a dense bur
 
 1. Implementer finishes all tasks; `npm test` green. The implementer cannot deploy (no Google or Slack account).
 2. Owner deploys a test copy per README, creates and installs the Slack app ("Slack app" section), sets the token,
-   runs "Check Slack connection", and runs `docs/verification.md` end to end with: owner, one staff account, two
-   ordinary test employees who have Slack accounts. This is the first real end-to-end run; any Apps Script or Slack
+   runs "Check Slack connection", and runs `docs/verification.md` end to end with: owner, one staff account that
+   also has a Slack account (it registers in AT3 and receives messages in AT6), two ordinary test employees who have
+   Slack accounts. This is the first real end-to-end run; any Apps Script or Slack
    API mismatch found here is fixed before the real event. Before the real event, the owner confirms with the Slack
    admin that Slack accounts use the Workspace email (otherwise many notices fail with `users_not_found`).
 3. Real event: new deployment (fresh `clasp create`, then `setup`), set `SLACK_BOT_TOKEN` in the new script

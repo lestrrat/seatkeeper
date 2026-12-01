@@ -197,6 +197,13 @@ registrations wait unprocessed until you fix the value. Nothing is lost.
   tab, so `Reservations`, `Responses`, and `Log` can grow past their starting size. `docs/verification.md` "Sheet grid
   growth check" confirms this on a real Sheet.
 
+## Known limitations
+
+- **A hand-edited `notify_kind` cell stalls sending.** Only Seatkeeper writes that column. If someone types an unknown
+  value into it, the sender's run fails on that row and retries it every 10 minutes. The row never turns `FAILED`.
+- **A wrong account running `setup` is told which account must run it.** When `OWNER_EMAIL` is unset, the error reads
+  `NOT_AUTHORIZED: setup must be run by <effective user email>`.
+
 ## Tests
 
 The tests use Node's built-in test runner and need no npm packages. Run them under the resource cap this repository
