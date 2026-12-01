@@ -616,6 +616,205 @@ var SeatCore = (function () {
     return out;
   }
 
+  // ====
+  // Notifications
+  // ====
+
+  function truncateError(error) {
+    var s = String(error === null || error === undefined || error === '' ? 'unknown_error' : error);
+    return s.slice(0, LIMITS.ERROR_MAX_LEN);
+  }
+
+  function isStaleSending(r, nowMs, staleMs) {
+    if (r.notifyStatus !== NOTIFY_STATUS.SENDING) return false;
+    // A SENDING row without a claim time can never become fresh again, so it counts as stale.
+    if (isBlank(r.notifyClaimedMs)) return true;
+    return r.notifyClaimedMs <= nowMs - staleMs;
+  }
+
+  function claimNotifications(reservations, nowMs, opts) {
+    var staleMs = opts.staleMs;
+    var limit = opts.limit;
+    var eligible = [];
+    for (var i = 0; i < reservations.length; i++) {
+      var r = reservations[i];
+      if (r.notifyStatus === NOTIFY_STATUS.PENDING || isStaleSending(r, nowMs, staleMs)) eligible.push(i);
+    }
+    eligible.sort(function (a, b) {
+      return compareSubmissions(reservations[a], reservations[b]);
+    });
+    var list = reservations.slice();
+    var claims = [];
+    var dirtyIds = [];
+    for (var j = 0; j < eligible.length && j < limit; j++) {
+      var c = copy(list[eligible[j]]);
+      c.notifyStatus = NOTIFY_STATUS.SENDING;
+      c.notifyClaimedMs = nowMs;
+      list[eligible[j]] = c;
+      dirtyIds.push(c.reservationId);
+      claims.push({ reservationId: c.reservationId, email: c.email, name: c.name, kind: c.notifyKind });
+    }
+    return { claims: claims, reservations: list, dirtyIds: dirtyIds };
+  }
+
+  function recordNotificationResults(reservations, results, nowMs) {
+    var list = reservations.slice();
+    var dirtyIds = [];
+    var events = [];
+    for (var i = 0; i < results.length; i++) {
+      var res = results[i];
+      var idx = findIndexById(list, res.reservationId);
+      if (idx === -1) continue;
+      var cur = list[idx];
+      // State changed meanwhile (cancelled, promoted, requeued, or reclaimed with another kind): ignore.
+      if (cur.notifyStatus !== NOTIFY_STATUS.SENDING || cur.notifyKind !== res.kind) continue;
+      var r = copy(cur);
+      if (res.ok) {
+        r.notifyStatus = NOTIFY_STATUS.SENT;
+        r.notifyError = '';
+      } else {
+        r.notifyStatus = NOTIFY_STATUS.FAILED;
+        r.notifyError = truncateError(res.error);
+        events.push({ action: 'NOTIFY_FAILED', reservationId: r.reservationId, detail: r.notifyError });
+      }
+      r.notifyAttempts = (Number(r.notifyAttempts) || 0) + 1;
+      r.notifyLastAttemptMs = nowMs;
+      r.notifyClaimedMs = null;
+      list[idx] = r;
+      addDirty(dirtyIds, r.reservationId);
+    }
+    return { reservations: list, dirtyIds: dirtyIds, events: events };
+  }
+
+  function failPendingNotifications(reservations, error, nowMs, staleMs) {
+    var list = reservations.slice();
+    var dirtyIds = [];
+    var events = [];
+    var message = truncateError(error);
+    for (var i = 0; i < list.length; i++) {
+      var cur = list[i];
+      if (cur.notifyStatus !== NOTIFY_STATUS.PENDING && !isStaleSending(cur, nowMs, staleMs)) continue;
+      var r = copy(cur);
+      r.notifyStatus = NOTIFY_STATUS.FAILED;
+      r.notifyClaimedMs = null;
+      r.notifyError = message;
+      r.notifyAttempts = (Number(r.notifyAttempts) || 0) + 1;
+      r.notifyLastAttemptMs = nowMs;
+      list[i] = r;
+      dirtyIds.push(r.reservationId);
+      events.push({ action: 'NOTIFY_FAILED', reservationId: r.reservationId, detail: message });
+    }
+    return { reservations: list, dirtyIds: dirtyIds, count: dirtyIds.length, events: events };
+  }
+
+  function requeueFailedNotifications(reservations) {
+    var list = reservations.slice();
+    var dirtyIds = [];
+    var events = [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].notifyStatus !== NOTIFY_STATUS.FAILED) continue;
+      var r = copy(list[i]);
+      r.notifyStatus = NOTIFY_STATUS.PENDING;
+      list[i] = r;
+      dirtyIds.push(r.reservationId);
+      events.push({ action: 'NOTIFY_REQUEUED', reservationId: r.reservationId, detail: '' });
+    }
+    return { reservations: list, dirtyIds: dirtyIds, count: dirtyIds.length, events: events };
+  }
+
+  // ====
+  // Slack text and responses
+  // ====
+
+  function slackEscape(s) {
+    return String(s === null || s === undefined ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  var SEAT_CONFIRMED_LINE = 'Your seat is confirmed. At the door, give your name or work email.';
+
+  var MESSAGE_TEMPLATES = {
+    CONFIRMED: {
+      title: 'Confirmed: ',
+      lines: [
+        SEAT_CONFIRMED_LINE,
+        'If you cannot attend, contact the organizers so your seat can go to someone on the waitlist.'
+      ]
+    },
+    WAITLISTED: {
+      title: 'Waitlisted: ',
+      lines: [
+        'The event is full and you are on the waitlist. Being on the waitlist does not guarantee admission. ' +
+          'We will message you here if a seat opens.'
+      ]
+    },
+    PROMOTED: {
+      title: 'Confirmed from waitlist: ',
+      lines: ['A seat opened and it is now yours. ' + SEAT_CONFIRMED_LINE]
+    },
+    CANCELLED: {
+      title: 'Cancelled: ',
+      lines: ['Your reservation has been cancelled by the organizers.']
+    }
+  };
+
+  function buildSlackMessage(claim, config) {
+    if (!Object.prototype.hasOwnProperty.call(MESSAGE_TEMPLATES, claim.kind)) {
+      throw new Error('Unknown notification kind: ' + claim.kind);
+    }
+    var t = MESSAGE_TEMPLATES[claim.kind];
+    var eventName = slackEscape(config.eventName);
+    var lines = ['*' + t.title + eventName + '*', 'Hi ' + slackEscape(claim.name) + ','];
+    lines = lines.concat(t.lines);
+    lines.push('Event: ' + eventName);
+    lines.push('Date: ' + slackEscape(config.eventDate));
+    lines.push('Venue: ' + slackEscape(config.eventVenue));
+    lines.push('Questions? Contact the event organizers.');
+    return { text: lines.join('\n') };
+  }
+
+  function headerValue(headers, name) {
+    var want = name.toLowerCase();
+    for (var k in headers || {}) {
+      if (Object.prototype.hasOwnProperty.call(headers, k) && k.toLowerCase() === want) return headers[k];
+    }
+    return undefined;
+  }
+
+  function rateLimited(step, headers) {
+    var raw = cellText(headerValue(headers, 'Retry-After'));
+    var sec = /^\d+$/.test(raw) ? Number(raw) : 0;
+    if (!(sec > 0)) sec = LIMITS.SLACK_DEFAULT_RETRY_AFTER_SEC;
+    return { ok: false, rateLimited: true, retryAfterSec: sec, error: step + ': ratelimited retry_after=' + sec + 's' };
+  }
+
+  function classifySlackResponse(step, httpCode, headers, bodyText) {
+    if (httpCode === 429) return rateLimited(step, headers);
+    if (httpCode !== 200) return { ok: false, error: step + ': http_' + httpCode };
+    var json;
+    try {
+      json = JSON.parse(bodyText);
+    } catch (e) {
+      return { ok: false, error: step + ': bad_response' };
+    }
+    if (json === null || typeof json !== 'object') return { ok: false, error: step + ': bad_response' };
+    if (json.ok !== true) {
+      if (json.error === 'ratelimited') return rateLimited(step, headers);
+      var result = { ok: false, error: step + ': ' + (json.error || 'unknown_error') };
+      if (SLACK_FATAL_ERRORS.indexOf(json.error) !== -1) result.fatal = true;
+      return result;
+    }
+    return { ok: true, data: json };
+  }
+
+  function redactSecret(text, secret) {
+    var s = String(text === null || text === undefined ? '' : text);
+    if (secret === null || secret === undefined || secret === '') return s;
+    return s.split(String(secret)).join('[redacted]');
+  }
+
   return {
     STATUS: STATUS,
     NOTIFY_KIND: NOTIFY_KIND,
@@ -643,7 +842,15 @@ var SeatCore = (function () {
     cancelReservation: cancelReservation,
     checkIn: checkIn,
     toAttendeeView: toAttendeeView,
-    searchRoster: searchRoster
+    searchRoster: searchRoster,
+    claimNotifications: claimNotifications,
+    recordNotificationResults: recordNotificationResults,
+    failPendingNotifications: failPendingNotifications,
+    requeueFailedNotifications: requeueFailedNotifications,
+    slackEscape: slackEscape,
+    buildSlackMessage: buildSlackMessage,
+    classifySlackResponse: classifySlackResponse,
+    redactSecret: redactSecret
   };
 })();
 
