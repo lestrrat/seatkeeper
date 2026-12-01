@@ -69,6 +69,33 @@ test('a string starting with = throws; a leading quote is stripped on store', ()
   assert.deepEqual(sheet.getRange(2, 2, 1, 2).getValues(), [['=SUM(1)', 'plain']]);
 });
 
+test('a new tab has a 1000-row grid; ranges past it throw until insertRowsAfter grows it', () => {
+  const { ctx, state, ss, lock } = setup();
+  const sheet = ss.insertSheet('Scratch');
+  assert.equal(sheet.getMaxRows(), 1000);
+  lock.tryLock(1000);
+  sheet.getRange(1000, 1).setValue("'last");
+  assert.throws(() => sheet.getRange(1001, 1).setValue("'past"), /outside the 1000-row grid/);
+  assert.throws(() => sheet.getRange(999, 1, 3, 1).setValues([["'a"], ["'b"], ["'c"]]), /outside the 1000-row grid/);
+  sheet.insertRowsAfter(sheet.getMaxRows(), 2);
+  assert.equal(sheet.getMaxRows(), 1002);
+  sheet.getRange(1001, 1, 2, 1).setValues([["'a"], ["'b"]]);
+  ctx.SpreadsheetApp.flush();
+  lock.releaseLock();
+  assert.deepEqual(state.sheetData('Scratch').slice(999).map((r) => r[0]), ['last', 'a', 'b']);
+  const seeded = state.seedSheet('Big', Array.from({ length: 1200 }, (_, i) => ['r' + i]));
+  assert.equal(seeded.maxRows, 1200, 'seeding more rows than the default grid enlarges it');
+});
+
+test('insertRowsAfter in the middle shifts later rows down', () => {
+  const { state, ss } = setup();
+  state.seedSheet('Mid', [['h'], ['a'], ['b']]);
+  const sheet = ss.getSheetByName('Mid');
+  sheet.insertRowsAfter(2, 1);
+  assert.deepEqual(state.sheetData('Mid').map((r) => r[0]), ['h', 'a', undefined, 'b']);
+  assert.equal(sheet.getMaxRows(), 1001);
+});
+
 test('calling an unimplemented fake method throws a fake error', () => {
   const { ctx, ss } = setup();
   assert.throws(() => ctx.SpreadsheetApp.create('x'), /fake: SpreadsheetApp.create not implemented/);

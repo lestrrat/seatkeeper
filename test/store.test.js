@@ -193,6 +193,34 @@ test('new rows land after the last spec row even when an extra column is filled 
   assert.equal(state.lock.holds.at(-1).writes[0].row, 6);
 });
 
+test('writeDirty_ grows a full 1000-row grid before appending a new reservation', () => {
+  const { ctx, state, ss } = setup();
+  const recs = Array.from({ length: 999 }, (_, i) => reservation('r' + String(i).padStart(4, '0'), i));
+  seedReservations(state, RES_HEADERS, recs);
+  const sheet = ss.getSheetByName('Reservations');
+  assert.equal(sheet.getMaxRows(), 1000, 'header + 999 rows fill the default grid');
+  const table = ctx.readTable_(ss, 'Reservations');
+  const extra = [reservation('n1', 2000), reservation('n2', 2001)];
+  locked(ctx, () => ctx.writeDirty_(table, [...table.records, ...extra], ['n1', 'n2']));
+  assert.deepEqual(state.lock.holds.at(-1).writes,
+    [{ sheet: 'Reservations', row: 1001, col: 1, numRows: 2, numCols: RES_HEADERS.length }]);
+  assert.ok(sheet.getMaxRows() >= 1002);
+  const reread = ctx.readTable_(ss, 'Reservations');
+  assert.equal(reread.records.length, 1001);
+  assert.deepEqual(plain(reread.records.at(-1)), extra[1]);
+});
+
+test('appendLog_ grows a full Log grid', () => {
+  const { ctx, state, ss } = setup();
+  const rows = [LOG_HEADERS];
+  for (let i = 1; i < 1000; i++) rows.push([new Date(T0), 'system', 'X', '', 'row ' + i]);
+  state.seedSheet('Log', rows);
+  locked(ctx, () => ctx.appendLog_(ss, 'system', [{ action: 'SETUP', reservationId: '', detail: 'past the grid' }], T0));
+  const data = state.sheetData('Log');
+  assert.equal(data.length, 1001);
+  assert.equal(data[1000][4], 'past the grid');
+});
+
 test('readTable_ skips blank rows between records and reports their real row numbers', () => {
   const { ctx, state, ss } = setup();
   const blank = RES_HEADERS.map(() => '');

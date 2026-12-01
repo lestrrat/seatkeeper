@@ -193,6 +193,9 @@ registrations wait unprocessed until you fix the value. Nothing is lost.
 - **Do not edit or sort `Reservations` by hand.** Each run writes a reservation back to the row number where it read
   it, and hand edits are not covered by the script lock. Use filter views to look at subsets. Columns you add to the
   right of or between Seatkeeper's columns are never written by the script.
+- **Tab size:** when a new row would land below a tab's last row, Seatkeeper first adds rows at the bottom of that
+  tab, so `Reservations`, `Responses`, and `Log` can grow past their starting size. `docs/verification.md` "Sheet grid
+  growth check" confirms this on a real Sheet.
 
 ## Tests
 

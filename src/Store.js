@@ -81,8 +81,13 @@ function readTable_(ss, tabName) {
   };
 }
 
-// Writes one block of records starting at sheet row `startRow`: one setValues per column run.
+// Writes one block of records starting at sheet row `startRow`: one setValues per column run. First grows the
+// sheet's grid when the block would end past its last row. Apps Script does not document what a range outside the
+// grid does, so this is defensive; inserting rows after the last row moves no data.
 function writeBlock_(sheet, columns, headerRow, startRow, records) {
+  var lastNeeded = startRow + records.length - 1;
+  var maxRows = sheet.getMaxRows();
+  if (lastNeeded > maxRows) sheet.insertRowsAfter(maxRows, lastNeeded - maxRows);
   var runs = SeatCore.columnRuns(columns, headerRow);
   var rows = records.map(function (r) { return SeatCore.recordToRow(columns, headerRow, r); });
   for (var i = 0; i < runs.length; i++) {

@@ -493,6 +493,17 @@ clockMs_() → number                   // Date.now(); used for the settle cutof
 
 Failure: header mismatch or unset properties throw with the messages above; callers let them propagate.
 
+Grid growth (added during implementation): before each block write, `writeDirty_` and `appendRecords_` compare the
+block's last row with `sheet.getMaxRows()` and, when it is larger, call
+`sheet.insertRowsAfter(sheet.getMaxRows(), lastRow - getMaxRows())`. Google's Apps Script reference documents
+`getMaxRows()` ("Returns the current number of rows in the sheet, regardless of content.") and
+`insertRowsAfter(afterPosition, howMany)` ("Inserts a number of rows after the given row position."), but it does not
+state what happens when `getRange`/`setValues` targets rows outside the grid, nor the row count of a new sheet. So the
+out-of-grid failure is undocumented and unconfirmed. The growth step is defensive and harmless either way: rows are
+added only after the last row, so no data moves. It matters at the scale target because Reservations and Responses
+need 1001 rows for 1000 registrations, and Log fills sooner. The Node fake models a new tab as 1000 rows and throws on
+ranges past `getMaxRows()`. `docs/verification.md` "Sheet grid growth check" is the live check.
+
 ### Component: Auth (src/Auth.js)
 
 ```
@@ -779,6 +790,9 @@ Token rotation: replace the Script Property value, then re-run step 6.
   starting with `=` written → `'formula injection'`; `UrlFetchApp.fetch` while `lock.held` →
   `'slack call under lock'`. Because `slackCall_` turns fetch throws into `fetch_error`, every test that sends also
   asserts `slack.calls.every(c => !c.lockHeld)`. Strings starting with `'` are stored without the `'`.
+  Grid (added during implementation): a new tab has a 1000-row grid, a range ending past `getMaxRows()` throws
+  `fake: range rows … are outside the …-row grid`, `insertRowsAfter` grows the grid, and `seedSheet` enlarges it to fit
+  the seeded rows.
 - `state.sheetsDown = true` makes every `SpreadsheetApp` (incl. `openById` and `flush`), Spreadsheet, Sheet, and Range
   method throw `Error('fake: Sheets unavailable')`
   (models a service failure or crash between a Slack call and its record step; tests set it from `slack.onFetch`).

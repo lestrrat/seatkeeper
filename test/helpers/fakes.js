@@ -119,8 +119,12 @@ function createFakeEnv(opts) {
     return ssModel.sheets.find((s) => s.name === name) || null;
   }
 
+  // A new tab has a 1000-row grid. Ranges past the grid's last row throw (see makeRange); insertRowsAfter grows it.
+  const DEFAULT_GRID_ROWS = 1000;
+
   function addSheet(ssModel, name) {
-    const model = { name, data: [], frozenRows: 0, numberFormats: [], protections: [], conditionalRules: [] };
+    const model = { name, data: [], maxRows: DEFAULT_GRID_ROWS, frozenRows: 0, numberFormats: [], protections: [],
+      conditionalRules: [] };
     ssModel.sheets.push(model);
     return model;
   }
@@ -180,6 +184,10 @@ function createFakeEnv(opts) {
   function makeRange(model, row, col, numRows, numCols) {
     if (row < 1 || col < 1 || numRows < 1 || numCols < 1) {
       throw new Error('fake: invalid range ' + [row, col, numRows, numCols].join(','));
+    }
+    if (row + numRows - 1 > model.maxRows) {
+      throw new Error('fake: range rows ' + row + '-' + (row + numRows - 1) + ' are outside the ' + model.maxRows +
+        '-row grid of sheet ' + model.name);
     }
     function read(fn) {
       checkSheetsUp();
@@ -242,7 +250,19 @@ function createFakeEnv(opts) {
         model.frozenRows = n;
         return this;
       },
-      getMaxRows: () => (checkSheetsUp(), Math.max(model.maxRows || 1000, model.data.length)),
+      getMaxRows: () => (checkSheetsUp(), model.maxRows),
+      insertRowsAfter(afterPosition, howMany) {
+        checkSheetsUp();
+        if (afterPosition < 1 || afterPosition > model.maxRows || howMany < 1) {
+          throw new Error('fake: invalid insertRowsAfter ' + afterPosition + ',' + howMany);
+        }
+        if (model.data.length > afterPosition) {
+          model.data.splice(afterPosition, 0, ...Array.from({ length: howMany }, () => []));
+        }
+        model.maxRows += howMany;
+        state.writeLog.push({ type: 'insertRows', sheet: model.name, afterPosition, howMany });
+        return this;
+      },
       getProtections(type) {
         checkSheetsUp();
         return model.protections.filter((p) => p.type === type).map((p) => makeProtection(p));
@@ -689,6 +709,7 @@ function createFakeEnv(opts) {
     const ssModel = ensureSpreadsheet(spreadsheetId || state.activeSpreadsheetId);
     const model = findSheet(ssModel, name) || addSheet(ssModel, name);
     model.data = rows.map((r) => r.slice());
+    model.maxRows = Math.max(model.maxRows, rows.length);
     return model;
   };
 

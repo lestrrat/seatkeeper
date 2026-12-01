@@ -143,3 +143,15 @@ Part (b), ordinary employee:
    `{ok: false, reason: 'NOT_AUTHORIZED'}`, and expect that row to stay `CONFIRMED` with an empty `checked_in_at`.
 5. Run the same line with `menuRetryFailed()` and then with `menuCheckSlack()`. Expect the failure handler to print an
    error whose message is `NOT_AUTHORIZED`.
+
+## Sheet grid growth check
+
+Seatkeeper adds rows at the bottom of a tab before writing past its last row. Google's documentation does not say
+what a write outside a sheet's grid does, so this check confirms the behavior on a real Sheet.
+
+1. As the owner, open the `Log` tab. Select every empty row below the last `Log` entry, right-click, and choose
+   "Delete rows", so the last entry is now the tab's last row. `Log` has a warning-only protection, so Sheets asks
+   for confirmation; accept it.
+2. Run Seatkeeper → Run setup (owner only). Setup appends one `SETUP` row to `Log`.
+3. Expect the new `SETUP` row directly below the previous last entry, one more row in the tab, and no error in the
+   Apps Script execution log for that run.
