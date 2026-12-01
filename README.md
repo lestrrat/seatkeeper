@@ -10,6 +10,61 @@ One deployment serves one event. For the next event, create a new deployment (a 
 The design, including every rule summarized here, is in `docs/design/seatkeeper.md`. The manual acceptance runbook is
 in `docs/verification.md`.
 
+## How it works
+
+The diagrams use Mermaid, which GitHub renders in place.
+
+Registration and notices. Seats are awarded in submission-time order, and a seat is saved before any message is sent:
+
+```mermaid
+flowchart TD
+    A[Employee opens the Form link from Slack] --> B[Form records the submission and verified work email]
+    B --> C[Form trigger or 5-minute timer starts a run]
+    C --> D[Under the script lock: read new responses at least 3 s old]
+    D --> E[Sort by submission time, then response ID]
+    E --> F{Email already holds an active reservation?}
+    F -- yes --> G[Keep the existing reservation and its position]
+    F -- no --> H{Confirmed plus checked-in below capacity?}
+    H -- yes --> I[Save CONFIRMED]
+    H -- no --> J[Save WAITLISTED]
+    I --> K[Notice pending]
+    J --> K
+    K --> L[Sender takes one notice at a time, outside the lock]
+    L --> M[Slack: look up the user by work email, then send the DM]
+    M --> N{Delivered?}
+    N -- yes --> O[Record sent]
+    N -- no --> P[Record FAILED, row turns red]
+    P --> Q[Organizer menu: Retry failed Slack messages]
+    Q --> K
+```
+
+Cancellation and waitlist promotion. Both run under the same script lock, so a new registration cannot take the seat:
+
+```mermaid
+flowchart TD
+    A[Organizer selects a row and picks Cancel selected reservation in the Seatkeeper menu] --> B{Status}
+    B -- CHECKED_IN --> C[Refused: a checked-in attendee cannot be cancelled]
+    B -- CONFIRMED or WAITLISTED --> D[Save CANCELLED and send a cancellation notice]
+    D --> E{Was the cancelled reservation CONFIRMED?}
+    E -- no --> F[Done]
+    E -- yes --> G[Promote the oldest WAITLISTED attendee to CONFIRMED]
+    G --> H[Send the promotion notice]
+```
+
+Day-of check-in. The server checks the staff role on every call:
+
+```mermaid
+flowchart TD
+    A[Staff opens the check-in web page on a phone] --> B{Account listed on the Staff tab?}
+    B -- no --> C[Not authorized: no roster data is returned]
+    B -- yes --> D[Search by name or work email]
+    D --> E[Select an attendee and tap Check in]
+    E --> F{Status}
+    F -- CONFIRMED --> G[Save CHECKED_IN with the time and the staff email]
+    F -- CHECKED_IN --> H[Return the original time and staff email, no new record]
+    F -- WAITLISTED or CANCELLED --> I[Rejected]
+```
+
 ## Deployment
 
 You need Node.js 22 or newer, `git`, and the Google Workspace account that will own the deployment (the "owner").
