@@ -511,6 +511,111 @@ var SeatCore = (function () {
     return { reservations: list, dirtyIds: dirtyIds, ledgerEntries: ledgerEntries, events: events };
   }
 
+  // ====
+  // Cancellation, check-in, search
+  // ====
+
+  function findIndexById(reservations, reservationId) {
+    for (var i = 0; i < reservations.length; i++) {
+      if (reservations[i].reservationId === reservationId) return i;
+    }
+    return -1;
+  }
+
+  function cancelReservation(reservations, capacity, reservationId, actorEmail, nowMs) {
+    var idx = findIndexById(reservations, reservationId);
+    var noop = function (reason) {
+      return { result: { ok: false, reason: reason }, reservations: reservations.slice(), dirtyIds: [], events: [] };
+    };
+    if (idx === -1) return noop('NOT_FOUND');
+    if (reservations[idx].status === STATUS.CANCELLED) return noop('ALREADY_CANCELLED');
+    if (reservations[idx].status === STATUS.CHECKED_IN) return noop('CHECKED_IN');
+
+    var list = reservations.slice();
+    var r = copy(list[idx]);
+    r.status = STATUS.CANCELLED;
+    r.cancelledMs = nowMs;
+    r.cancelledBy = normalizeEmail(actorEmail);
+    resetNotify(r, NOTIFY_KIND.CANCELLED);
+    list[idx] = r;
+    var dirtyIds = [r.reservationId];
+    var events = [{ action: 'CANCEL', reservationId: r.reservationId, detail: '' }];
+    var promoteEvents = [];
+    promoteInPlace(list, capacity, nowMs, dirtyIds, promoteEvents);
+    var promoted = [];
+    for (var i = 0; i < promoteEvents.length; i++) promoted.push(promoteEvents[i].reservationId);
+    return {
+      result: { ok: true, promoted: promoted },
+      reservations: list,
+      dirtyIds: dirtyIds,
+      events: events.concat(promoteEvents)
+    };
+  }
+
+  function toAttendeeView(r) {
+    return {
+      reservationId: r.reservationId,
+      name: r.name,
+      email: r.email,
+      status: r.status,
+      checkedInAt: isBlank(r.checkedInMs) ? null : new Date(r.checkedInMs).toISOString(),
+      checkedInBy: r.checkedInBy
+    };
+  }
+
+  function checkIn(reservations, reservationId, staffEmail, nowMs) {
+    var idx = findIndexById(reservations, reservationId);
+    var unchanged = function (result) {
+      return { result: result, reservations: reservations.slice(), dirtyIds: [], events: [] };
+    };
+    if (idx === -1) return unchanged({ ok: false, reason: 'NOT_FOUND' });
+    var current = reservations[idx];
+    if (current.status === STATUS.CHECKED_IN) {
+      return unchanged({ ok: true, alreadyCheckedIn: true, attendee: toAttendeeView(current) });
+    }
+    if (current.status !== STATUS.CONFIRMED) {
+      // WAITLISTED and CANCELLED (and any unexpected status) cannot check in.
+      return unchanged({ ok: false, reason: current.status, attendee: toAttendeeView(current) });
+    }
+    var list = reservations.slice();
+    var r = copy(current);
+    r.status = STATUS.CHECKED_IN;
+    r.checkedInMs = nowMs;
+    r.checkedInBy = normalizeEmail(staffEmail);
+    list[idx] = r;
+    return {
+      result: { ok: true, alreadyCheckedIn: false, attendee: toAttendeeView(r) },
+      reservations: list,
+      dirtyIds: [r.reservationId],
+      events: [{ action: 'CHECK_IN', reservationId: r.reservationId, detail: '' }]
+    };
+  }
+
+  function searchRoster(reservations, query, limit) {
+    var q = String(query === null || query === undefined ? '' : query).trim().toLowerCase();
+    if (q.length < LIMITS.SEARCH_MIN_LEN) return [];
+    var max = limit === undefined || limit === null ? LIMITS.SEARCH_LIMIT : limit;
+    var matches = [];
+    for (var i = 0; i < reservations.length; i++) {
+      var r = reservations[i];
+      var name = String(r.name || '').toLowerCase();
+      var email = String(r.email || '').toLowerCase();
+      if (name.indexOf(q) !== -1 || email.indexOf(q) !== -1) {
+        matches.push({ key1: name, key2: email, r: r });
+      }
+    }
+    matches.sort(function (a, b) {
+      if (a.key1 < b.key1) return -1;
+      if (a.key1 > b.key1) return 1;
+      if (a.key2 < b.key2) return -1;
+      if (a.key2 > b.key2) return 1;
+      return 0;
+    });
+    var out = [];
+    for (var j = 0; j < matches.length && j < max; j++) out.push(toAttendeeView(matches[j].r));
+    return out;
+  }
+
   return {
     STATUS: STATUS,
     NOTIFY_KIND: NOTIFY_KIND,
@@ -534,7 +639,11 @@ var SeatCore = (function () {
     occupiedCount: occupiedCount,
     promoteWaitlist: promoteWaitlist,
     selectReadyResponses: selectReadyResponses,
-    ingestResponses: ingestResponses
+    ingestResponses: ingestResponses,
+    cancelReservation: cancelReservation,
+    checkIn: checkIn,
+    toAttendeeView: toAttendeeView,
+    searchRoster: searchRoster
   };
 })();
 
