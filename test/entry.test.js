@@ -12,7 +12,7 @@ const RES_HEADERS = SeatCore.COLUMNS.Reservations.map((c) => c.header);
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 const PUBLIC_FUNCTIONS = ['onOpen', 'onTimerTrigger', 'menuCheckInSelected', 'menuCancelSelected', 'menuRetryFailed',
-  'menuCheckSlack', 'setup', 'doGet', 'staffSearch', 'staffCheckIn', 'menuAddStaffLink', 'menuRemoveStaffLink', 'addStaffLink'];
+  'menuCheckSlack', 'setup', 'doGet', 'staffSearch', 'staffCheckIn', 'menuAddStaffLink', 'menuRemoveStaffLink', 'addStaffLink', 'menuOpenCheckin', 'menuCloseCheckin'];
 
 function setup(opts) {
   const { ctx, state } = loadSandbox();
@@ -64,6 +64,8 @@ test('onOpen builds the Seatkeeper menu', () => {
     'Cancel selected reservation → menuCancelSelected',
     'Retry failed Slack messages → menuRetryFailed',
     '---',
+    'Open check-in → menuOpenCheckin',
+    'Close check-in → menuCloseCheckin',
     'Add check-in link → menuAddStaffLink',
     'Remove check-in link → menuRemoveStaffLink',
     '---',
@@ -133,7 +135,7 @@ test('AT6 entry: anyone but the owner is denied everywhere, including an unknown
     env.state.ui.responses = ['YES'];
     env.as(who);
     for (const fn of ['menuCheckInSelected', 'menuCancelSelected', 'menuRetryFailed', 'menuCheckSlack',
-      'menuAddStaffLink', 'menuRemoveStaffLink']) {
+      'menuAddStaffLink', 'menuRemoveStaffLink', 'menuOpenCheckin', 'menuCloseCheckin']) {
       assert.throws(() => env.ctx[fn](), { message: 'NOT_AUTHORIZED' }, fn);
     }
     env.ctx.setupImpl_ = () => { throw new Error('must not run'); };

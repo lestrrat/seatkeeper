@@ -30,6 +30,7 @@ function setup() {
   state.seedSheet('Reservations', [HEADERS, ...rows.map((r) =>
     SeatCore.recordToRow(SeatCore.COLUMNS.Reservations, HEADERS, r)
       .map((v) => (typeof v === 'string' && v.startsWith("'") ? v.slice(1) : v)))]);
+  state.properties.CHECKIN_OPEN = 'true';
   state.activeEmail = 'owner@example.com';
   return { ctx, state };
 }
@@ -42,6 +43,7 @@ function addLink(env, name, url) {
   env.state.activeEmail = '';
   if (!out.ok) return null;
   assert.equal(out.link, URL + '?k=' + key);
+  assert.deepEqual(out.qr, plain(env.ctx.SeatQr.encode(out.link)));
   return key;
 }
 
@@ -96,7 +98,6 @@ test('no key, a wrong key, or a removed key gets nothing', () => {
 test('a wrong page address, a second link for a name, and a weak key shape are rejected', () => {
   const env = setup();
   assert.equal(addLink(env, 'Kim', 'https://example.com/exec'), null);
-  assert.equal(env.state.properties.CHECKIN_URL, undefined);
   assert.ok(addLink(env, 'Kim'));
   assert.equal(addLink(env, 'KIM'), null);
   env.state.activeEmail = 'owner@example.com';
@@ -104,6 +105,19 @@ test('a wrong page address, a second link for a name, and a weak key shape are r
     assert.equal(env.ctx.addStaffLink('Lee', URL, bad).ok, false);
   }
   assert.deepEqual(Object.keys(JSON.parse(env.state.properties.STAFF_KEYS)), ['kim']);
+});
+
+test('the address box is filled only with the published address, and is blank otherwise', () => {
+  const env = setup();
+  addLink(env, 'Kim');
+  const open = () => {
+    env.state.activeEmail = 'owner@example.com';
+    env.ctx.menuAddStaffLink();
+    return plain(env.state.htmlOutputs.at(-1).vars);
+  };
+  assert.deepEqual(open(), { pageUrl: '' }, 'an address typed earlier is not offered again');
+  env.ctx.DeployedCheckin = { url: URL };
+  assert.deepEqual(open(), { pageUrl: URL });
 });
 
 test('only the owner can open the dialog or add a link', () => {

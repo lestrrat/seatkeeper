@@ -121,10 +121,14 @@ message that Slack had already delivered.
 The owner checks in, cancels, and retries from the Sheet's **Seatkeeper** menu, through the locked service functions.
 Staff check in on a web page (`doGet`, `CheckIn.html`). The web app runs as the owner and admits anonymous visitors,
 because a personal account cannot reliably identify another visitor. Each staff member has a link with a random key.
-The owner's browser creates the key with `crypto.getRandomValues` in the `AddLink.html` dialog. Script Property
+The owner's browser creates the key with `crypto.getRandomValues` in the `AddLink.html` dialog. The dialog shows a QR code of the link, made by
+`src/Qr.js` so that no outside service sees the key.
+`scripts/deploy-checkin.js` records the page address in the gitignored `src/DeployedUrl.js`, because
+`ScriptApp.getService().getUrl()` returned an address that matched no deployment. Script Property
 `STAFF_KEYS` stores only each key's hash. `staffSearch` returns names, statuses, and times, never Slack member IDs.
 `staffCheckIn` records `staff:<name>` as the actor. Anyone who holds a link has that staff member's access until the
-owner removes it.
+owner removes it. The page works only while Script Property `CHECKIN_OPEN` is `true`, which **Open check-in** sets and
+**Close check-in** clears. It starts closed, and an invalid key is not told whether check-in is open.
 
 ## Public functions
 
@@ -135,6 +139,7 @@ owner removes it.
 | `menuCheckInSelected`, `menuCancelSelected`, `menuRetryFailed`, `menuCheckSlack` | `requireOwner_` |
 | `doGet`, `staffSearch`, `staffCheckIn` | `staffNameForKey_` |
 | `menuAddStaffLink`, `menuRemoveStaffLink`, `addStaffLink` | `requireOwner_` |
+| `menuOpenCheckin`, `menuCloseCheckin` | `requireOwner_` |
 | `setup` | the first run records the active user as owner; later runs require that owner |
 
 ## Verification against real services

@@ -77,7 +77,9 @@ flowchart TD
 flowchart TD
     A[Staff opens their personal link on a phone] --> B{Link valid?}
     B -- no --> C[Show no event or attendee data]
-    B -- yes --> D[Search by name]
+    B -- yes --> J{Check-in opened by the owner?}
+    J -- no --> K[Show Check-in is not open]
+    J -- yes --> D[Search by name]
     D --> E{Reservation status}
     E -- CONFIRMED --> F[Tap Check in and confirm]
     F --> G[Save CHECKED_IN with the time and the staff name]

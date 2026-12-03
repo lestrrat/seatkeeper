@@ -91,10 +91,10 @@
           });
         }
 
-        function notValid() {
+        function refused(reason) {
           clearResults();
           hint.textContent = '';
-          showBanner('error', 'This check-in link is no longer valid.');
+          showBanner('error', reason === 'CLOSED' ? 'Check-in is closed.' : 'This check-in link is no longer valid.');
         }
 
         function search() {
@@ -109,7 +109,7 @@
           google.script.run
             .withSuccessHandler(function (res) {
               if (mine !== searchNumber) return;
-              if (!res || !res.ok) return notValid();
+              if (!res || !res.ok) return refused(res && res.reason);
               render(res.results);
             })
             .withFailureHandler(function (error) {
@@ -121,7 +121,7 @@
         function checkIn(reservationId) {
           google.script.run
             .withSuccessHandler(function (res) {
-              if (res && res.reason === 'NOT_AUTHORIZED') return notValid();
+              if (res && (res.reason === 'NOT_AUTHORIZED' || res.reason === 'CLOSED')) return refused(res.reason);
               if (res && res.ok && res.alreadyCheckedIn) {
                 showBanner('warn', 'Already checked in: ' + res.name + ', ' + timeText(res.checkedInAt));
               } else if (res && res.ok) {
