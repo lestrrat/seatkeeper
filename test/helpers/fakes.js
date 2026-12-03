@@ -86,7 +86,7 @@ function createFakeEnv(opts) {
     lock: { held: false, busy: false, busyQueue: [], attempts: [], holds: [], unflushed: 0 },
     triggers: [],
     nextTriggerId: 1,
-    ui: { alerts: [], prompts: [], responses: [], menus: [] },
+    ui: { alerts: [], prompts: [], dialogs: [], responses: [], menus: [] },
     active: { sheetName: null, rowStart: 2, numRows: 1 },
     consoleLines: [],
     sleeps: [],
@@ -381,6 +381,9 @@ function createFakeEnv(opts) {
         getResponseText: () => queued || '',
       });
     },
+    showModalDialog(output, title) {
+      state.ui.dialogs.push(title);
+    },
     createMenu(name) {
       const menu = { name, items: [] };
       state.ui.menus.push(menu);
@@ -540,7 +543,6 @@ function createFakeEnv(opts) {
     sleep(ms) {
       state.sleeps.push(ms);
     },
-    getUuid: () => crypto.randomUUID(),
     DigestAlgorithm: Object.freeze({ SHA_256: 'SHA_256' }),
     // Apps Script returns signed bytes.
     computeDigest: (algorithm, value) => Array.from(new Int8Array(crypto.createHash('sha256').update(value).digest())),
@@ -558,6 +560,8 @@ function createFakeEnv(opts) {
         out.metaTags.push({ name, value });
         return api;
       },
+      setWidth: () => api,
+      setHeight: () => api,
     });
     return api;
   }
@@ -565,7 +569,7 @@ function createFakeEnv(opts) {
   const HtmlService = fakeObject('HtmlService', {
     createHtmlOutput: (html) => makeHtmlOutput({ content: String(html), title: null, metaTags: [] }),
     createTemplateFromFile(name) {
-      if (name !== 'CheckIn') throw new Error('fake: no HTML file ' + name);
+      if (name !== 'CheckIn' && name !== 'AddLink') throw new Error('fake: no HTML file ' + name);
       const template = {
         evaluate() {
           const vars = { ...template };

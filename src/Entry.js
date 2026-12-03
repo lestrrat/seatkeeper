@@ -73,33 +73,33 @@ function staffCheckIn(key, reservationId) {
   };
 }
 
+// Opens the dialog that creates a staff key in the owner's browser.
 function menuAddStaffLink() {
+  requireOwner_();
+  var template = HtmlService.createTemplateFromFile('AddLink');
+  template.savedUrl = getProp_('CHECKIN_URL') || '';
+  SpreadsheetApp.getUi().showModalDialog(template.evaluate().setWidth(480).setHeight(360), 'Add check-in link');
+}
+
+// Called by the AddLink dialog. Stores the page address and the hash of `key`, and returns the staff link.
+function addStaffLink(name, url, key) {
   var actor = requireOwner_();
-  var ui = SpreadsheetApp.getUi();
-  var url = getProp_('CHECKIN_URL');
-  if (url === null) {
-    var asked = ui.prompt('Check-in page address', 'Paste the web app URL, which ends in /exec. See HOWTO, ' +
-      'check-in page.', ui.ButtonSet.OK_CANCEL);
-    if (asked.getSelectedButton() !== ui.Button.OK) return;
-    url = asked.getResponseText().trim();
-    if (!CHECKIN_URL_RE_.test(url)) {
-      ui.alert('That is not a web app URL. It starts with https://script.google.com/ and ends in /exec.');
-      return;
-    }
-    setProp_('CHECKIN_URL', url);
+  var address = String(url).trim();
+  if (!CHECKIN_URL_RE_.test(address)) {
+    return { ok: false, message: 'The page address starts with https://script.google.com/ and ends in /exec.' };
   }
-  var who = ui.prompt('Add check-in link', 'Name of the staff member:', ui.ButtonSet.OK_CANCEL);
-  if (who.getSelectedButton() !== ui.Button.OK) return;
-  var name = who.getResponseText().trim();
-  var added = addStaffKey_(name, actor);
+  var clean = String(name).trim();
+  var added = addStaffKey_(clean, key, actor);
   if (!added.ok) {
-    ui.alert(added.reason === 'EXISTS'
-      ? name + ' already has a link. Remove it first to make a new one.'
-      : 'Enter a name of 1 to ' + STAFF_NAME_MAX_ + ' characters.');
-    return;
+    var messages = {
+      BAD_NAME: 'Enter a name of 1 to ' + STAFF_NAME_MAX_ + ' characters.',
+      EXISTS: clean + ' already has a link. Remove it first to make a new one.',
+      BAD_KEY: 'The browser did not create a usable key. Close this window and try again.'
+    };
+    return { ok: false, message: messages[added.reason] };
   }
-  ui.alert('Check-in link for ' + name, url + '?k=' + added.key +
-    '\n\nCopy it now; it is not shown again. Send it only to ' + name + '.', ui.ButtonSet.OK);
+  setProp_('CHECKIN_URL', address);
+  return { ok: true, link: address + '?k=' + key };
 }
 
 function menuRemoveStaffLink() {

@@ -32,19 +32,20 @@ function staffNames_() {
   return Object.keys(staff).sort().map(function (id) { return staff[id].name; });
 }
 
-// Returns { ok: true, key } or { ok: false, reason: 'BAD_NAME' | 'EXISTS' }.
-function addStaffKey_(name, actor) {
+// `key` comes from the owner's browser, which has a cryptographically secure random generator; Apps Script documents
+// none. Returns { ok: true } or { ok: false, reason: 'BAD_NAME' | 'BAD_KEY' | 'EXISTS' }.
+function addStaffKey_(name, key, actor) {
   var clean = String(name).trim();
   if (clean === '' || clean.length > STAFF_NAME_MAX_) return { ok: false, reason: 'BAD_NAME' };
+  if (typeof key !== 'string' || !STAFF_KEY_RE_.test(key)) return { ok: false, reason: 'BAD_KEY' };
   return withScriptLock_(LOCK_MS_.INTERACTIVE, function () {
     var staff = readStaff_();
     var id = clean.toLowerCase();
     if (Object.prototype.hasOwnProperty.call(staff, id)) return { ok: false, reason: 'EXISTS' };
-    var key = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '').toLowerCase();
     staff[id] = { name: clean, hash: hashStaffKey_(key) };
     setProp_('STAFF_KEYS', JSON.stringify(staff));
     appendLog_(openSpreadsheet_(), actor, [{ action: 'STAFF_ADD', reservationId: '', detail: clean }], nowMs_());
-    return { ok: true, key: key };
+    return { ok: true };
   });
 }
 
