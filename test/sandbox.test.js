@@ -26,11 +26,11 @@ test('src/*.js load without error and SeatCore is defined in the context', () =>
   const { ctx } = loadSandbox();
   assert.equal(typeof ctx.SeatCore, 'object');
   assert.equal(typeof ctx.SeatCore.normalizeEmail, 'function');
-  for (const name of ['SpreadsheetApp', 'FormApp', 'UrlFetchApp', 'Session', 'LockService', 'PropertiesService',
-    'Utilities', 'HtmlService', 'ScriptApp', 'Logger', 'console']) {
+  for (const name of ['SpreadsheetApp', 'UrlFetchApp', 'Session', 'LockService', 'PropertiesService',
+    'Utilities', 'ScriptApp', 'Logger', 'console']) {
     assert.equal(typeof ctx[name], 'object', name + ' is an object global');
   }
-  assert.equal(typeof ctx.MailApp, 'undefined');
+  for (const name of ['MailApp', 'FormApp']) assert.equal(typeof ctx[name], 'undefined', name);
 });
 
 test('a value write without the script lock throws', () => {
@@ -140,41 +140,28 @@ test('busyQueue entries are consumed one per tryLock before falling back to busy
   assert.deepEqual(state.lock.attempts.map((a) => a.ok), [false, true, false, true]);
 });
 
-test('onGetResponses runs after the responses snapshot is taken', () => {
-  const { ctx, state } = setup();
-  state.seedResponse({ id: 'r1', ms: 1000, email: 'a@example.com', name: 'A' });
-  state.onGetResponses = () => state.seedResponse({ id: 'r2', ms: 2000, email: 'b@example.com', name: 'B' });
-  const form = ctx.FormApp.openById(state.properties.FORM_ID);
-  const first = form.getResponses();
-  assert.deepEqual(first.map((r) => r.getId()), ['r1']);
-  state.onGetResponses = null;
-  const second = form.getResponses();
-  assert.deepEqual(second.map((r) => r.getId()), ['r1', 'r2']);
-  const r = second[0];
-  assert.equal(r.getTimestamp().getTime(), 1000);
-  assert.equal(r.getRespondentEmail(), 'a@example.com');
-  const items = r.getItemResponses();
-  assert.equal(String(items[0].getItem().getId()), state.properties.NAME_ITEM_ID);
-  assert.equal(items[0].getResponse(), 'A');
-  assert.equal(state.slack.users['a@example.com'], 'Ur1');
-  state.seedResponse({ id: 'r3', ms: 3000, email: 'c@example.com', name: 'C', slack: false });
-  assert.equal(state.slack.users['c@example.com'], undefined);
+test('connector tabs refuse every change except the header of an empty one', () => {
+  const { ctx, ss, lock } = setup();
+  const sheet = ss.getSheetByName('Registration requests');
+  lock.tryLock(1000);
+  assert.throws(() => sheet.getRange(2, 1).setValue("'x"), /write on connector tab/);
+  assert.throws(() => sheet.getRange(1, 1).setValue("'x"), /write on connector tab/);
+  assert.throws(() => sheet.getRange(2, 1).setNumberFormat('0'), /format on connector tab/);
+  assert.throws(() => sheet.protect(), /protect on connector tab/);
+  assert.throws(() => sheet.setFrozenRows(1), /setFrozenRows on connector tab/);
+  ctx.SpreadsheetApp.flush();
+  lock.releaseLock();
 });
 
 test('fake Slack default behavior: lookup, post, auth.test, invalid_auth, unknown method', () => {
   const { ctx, state } = setup();
-  state.slack.users['a@example.com'] = 'U1';
   const token = state.properties.SLACK_BOT_TOKEN;
   const parse = (resp) => JSON.parse(resp.getContentText());
 
-  const found = post(ctx, 'users.lookupByEmail', { email: 'A@example.com' }, token);
-  assert.equal(found.getResponseCode(), 200);
-  assert.deepEqual(found.getHeaders(), {});
-  assert.deepEqual(parse(found), { ok: true, user: { id: 'U1' } });
-  assert.deepEqual(parse(post(ctx, 'users.lookupByEmail', { email: 'x@example.com' }, token)),
-    { ok: false, error: 'users_not_found' });
-  assert.deepEqual(parse(post(ctx, 'chat.postMessage', { channel: 'U1', text: 'hi' }, token)),
-    { ok: true, channel: 'U1', ts: '1.0' });
+  const sent = post(ctx, 'chat.postMessage', { channel: 'U1', text: 'hi' }, token);
+  assert.equal(sent.getResponseCode(), 200);
+  assert.deepEqual(sent.getHeaders(), {});
+  assert.deepEqual(parse(sent), { ok: true, channel: 'U1', ts: '1.0' });
   assert.deepEqual(state.slack.dms, [{ channel: 'U1', text: 'hi' }]);
   assert.deepEqual(parse(post(ctx, 'auth.test', {}, token)), { ok: true, user: 'seatkeeper' });
   assert.deepEqual(parse(post(ctx, 'chat.postMessage', { channel: 'U1', text: 'x' }, 'wrong-token')),
@@ -183,10 +170,10 @@ test('fake Slack default behavior: lookup, post, auth.test, invalid_auth, unknow
   assert.deepEqual(parse(post(ctx, 'conversations.open', {}, token)), { ok: false, error: 'unknown_method' });
 
   const call = state.slack.calls[0];
-  assert.equal(call.url, API + 'users.lookupByEmail');
-  assert.equal(call.apiMethod, 'users.lookupByEmail');
+  assert.equal(call.url, API + 'chat.postMessage');
+  assert.equal(call.apiMethod, 'chat.postMessage');
   assert.equal(call.httpMethod, 'post');
-  assert.deepEqual(call.payload, { email: 'A@example.com' });
+  assert.deepEqual(call.payload, { channel: 'U1', text: 'hi' });
   assert.equal(call.headers.Authorization, 'Bearer ' + token);
   assert.equal(call.lockHeld, false);
 });
@@ -235,8 +222,8 @@ test('onFetch runs once per fetch after the call is recorded', () => {
   state.slack.onFetch = (call) => seen.push([call.apiMethod, state.slack.calls.length]);
   const token = state.properties.SLACK_BOT_TOKEN;
   post(ctx, 'auth.test', {}, token);
-  post(ctx, 'users.lookupByEmail', { email: 'x@example.com' }, token);
-  assert.deepEqual(seen, [['auth.test', 1], ['users.lookupByEmail', 2]]);
+  post(ctx, 'chat.postMessage', { channel: 'U1', text: 'x' }, token);
+  assert.deepEqual(seen, [['auth.test', 1], ['chat.postMessage', 2]]);
 });
 
 test('sheetsDown makes Sheets calls throw while properties and Slack keep working', () => {

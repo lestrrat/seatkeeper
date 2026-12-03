@@ -21,8 +21,7 @@ test('README has the required sections', () => {
 });
 
 test('README mentions the token property, bot scopes, and the main failure codes', () => {
-  for (const needle of ['SLACK_BOT_TOKEN', 'users:read.email', 'chat:write', 'im:write', 'token_missing',
-    'users_not_found']) {
+  for (const needle of ['SLACK_BOT_TOKEN', 'chat:write', 'im:write', 'token_missing', 'invalid_auth']) {
     assert.ok(readme.includes(needle), 'README does not mention ' + needle);
   }
 });

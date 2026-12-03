@@ -5,62 +5,51 @@
     <meta charset="utf-8">
     <style>
       body { font-family: system-ui, sans-serif; font-size: 16px; margin: 0; padding: 12px; max-width: 640px; }
-      h1 { font-size: 20px; margin: 4px 0 12px; }
-      form { display: flex; flex-direction: column; gap: 8px; }
+      h1 { font-size: 20px; margin: 4px 0; }
       input, button { font-size: 16px; min-height: 44px; padding: 8px 12px; box-sizing: border-box; }
-      input { width: 100%; }
+      input { width: 100%; margin-top: 8px; }
       button { cursor: pointer; }
-      #banner { margin: 12px 0; padding: 10px; border-radius: 4px; display: none; }
+      #banner { margin: 12px 0; padding: 12px; border-radius: 4px; display: none; font-weight: bold; }
       #banner.ok { display: block; background: #d9ead3; }
       #banner.warn { display: block; background: #fff2cc; }
       #banner.error { display: block; background: #f4cccc; }
-      #hint { color: #555; min-height: 20px; }
+      #who, #hint, .detail { color: #555; }
+      #hint { min-height: 20px; margin-top: 8px; }
       ul { list-style: none; padding: 0; margin: 0; }
       li { border-bottom: 1px solid #ddd; padding: 10px 0; display: flex; flex-direction: column; gap: 4px; }
       .name { font-weight: bold; }
-      .email, .state { color: #444; word-break: break-all; }
       .muted { color: #a61c00; }
     </style>
   </head>
-  <body>
-    <h1><?= eventName ?></h1>
-    <form id="search-form">
-      <input id="query" type="search" autocomplete="off" placeholder="Name or work email" aria-label="Name or work email">
-      <button id="search-button" type="submit">Search</button>
-    </form>
-    <div id="hint"></div>
+  <body data-key="<?= staffKey ?>">
+    <h1>Check-in: <?= eventName ?></h1>
+    <div id="who">Signed in as <?= staffName ?></div>
+    <input id="query" type="search" autocomplete="off" placeholder="Search name" aria-label="Search name">
+    <div id="hint">Type at least 2 characters.</div>
     <div id="banner" role="status"></div>
     <ul id="results"></ul>
 
     <script>
       (function () {
-        var MIN_LEN = 2;
+        var staffKey = document.body.getAttribute('data-key');
         var queryInput = document.getElementById('query');
         var hint = document.getElementById('hint');
         var banner = document.getElementById('banner');
         var results = document.getElementById('results');
-        var lastQuery = '';
-
-        function clear(node) {
-          while (node.firstChild) node.removeChild(node.firstChild);
-        }
+        var searchNumber = 0;
+        var timer = null;
 
         function showBanner(kind, text) {
           banner.className = kind;
           banner.textContent = text;
         }
 
-        function hideBanner() {
-          banner.className = '';
-          banner.textContent = '';
+        function clearResults() {
+          while (results.firstChild) results.removeChild(results.firstChild);
         }
 
         function timeText(iso) {
-          return iso ? new Date(iso).toLocaleTimeString() : '';
-        }
-
-        function failure(error) {
-          showBanner('error', 'Error: ' + (error && error.message ? error.message : String(error)));
+          return iso ? new Date(iso).toLocaleString() : '';
         }
 
         function textEl(tag, className, text) {
@@ -70,91 +59,88 @@
           return el;
         }
 
-        function renderResults(list) {
-          clear(results);
-          if (!list.length) {
-            hint.textContent = 'No matches.';
-            return;
-          }
+        function failure(error) {
           hint.textContent = '';
+          showBanner('error', 'No answer. Check the connection and search again. ' + (error && error.message || ''));
+        }
+
+        function render(list) {
+          clearResults();
+          hint.textContent = list.length ? '' : 'No matches.';
           list.forEach(function (a) {
             var li = document.createElement('li');
             li.appendChild(textEl('span', 'name', a.name || '(no name)'));
-            li.appendChild(textEl('span', 'email', a.email));
+            li.appendChild(textEl('span', 'detail', 'Registered ' + timeText(a.registeredAt)));
             if (a.status === 'CONFIRMED') {
-              li.appendChild(textEl('span', 'state', 'Confirmed'));
-              var btn = document.createElement('button');
-              btn.type = 'button';
-              btn.textContent = 'Check in';
-              btn.addEventListener('click', function () {
-                btn.disabled = true;
+              var button = textEl('button', '', 'Check in');
+              button.type = 'button';
+              button.addEventListener('click', function () {
+                if (!window.confirm('Check in ' + a.name + '?')) return;
+                button.disabled = true;
+                button.textContent = 'Checking in...';
                 checkIn(a.reservationId);
               });
-              li.appendChild(btn);
+              li.appendChild(button);
             } else if (a.status === 'CHECKED_IN') {
-              li.appendChild(textEl('span', 'state',
-                'Checked in at ' + timeText(a.checkedInAt) + ' by ' + a.checkedInBy));
+              li.appendChild(textEl('span', 'detail',
+                'Checked in ' + timeText(a.checkedInAt) + ' (' + a.checkedInBy + ')'));
             } else {
-              li.appendChild(textEl('span', 'state muted', 'Not admitted (' + a.status + ')'));
+              li.appendChild(textEl('span', 'muted', 'Not admitted: ' + a.status));
             }
             results.appendChild(li);
           });
         }
 
-        function search(q) {
-          var query = String(q || '').trim();
-          if (query.length < MIN_LEN) {
-            clear(results);
-            hint.textContent = 'Type at least ' + MIN_LEN + ' characters.';
+        function notValid() {
+          clearResults();
+          hint.textContent = '';
+          showBanner('error', 'This check-in link is no longer valid.');
+        }
+
+        function search() {
+          var query = queryInput.value.trim();
+          var mine = ++searchNumber;
+          if (query.length < 2) {
+            clearResults();
+            hint.textContent = 'Type at least 2 characters.';
             return;
           }
-          lastQuery = query;
           hint.textContent = 'Searching...';
           google.script.run
             .withSuccessHandler(function (res) {
-              if (!res || !res.ok) {
-                clear(results);
-                hint.textContent = '';
-                showBanner('error', res && res.reason === 'NOT_AUTHORIZED' ? 'Not authorized' : 'Search failed');
-                return;
-              }
-              renderResults(res.results);
+              if (mine !== searchNumber) return;
+              if (!res || !res.ok) return notValid();
+              render(res.results);
             })
             .withFailureHandler(function (error) {
-              hint.textContent = '';
-              failure(error);
+              if (mine === searchNumber) failure(error);
             })
-            .apiSearch(query);
+            .staffSearch(staffKey, query);
         }
 
         function checkIn(reservationId) {
           google.script.run
             .withSuccessHandler(function (res) {
+              if (res && res.reason === 'NOT_AUTHORIZED') return notValid();
               if (res && res.ok && res.alreadyCheckedIn) {
-                showBanner('warn', 'Already checked in at ' + timeText(res.attendee.checkedInAt) + ' by ' +
-                  res.attendee.checkedInBy);
+                showBanner('warn', 'Already checked in: ' + res.name + ', ' + timeText(res.checkedInAt));
               } else if (res && res.ok) {
-                showBanner('ok', 'Checked in');
+                showBanner('ok', 'Checked in: ' + res.name);
               } else if (res && res.reason === 'BUSY') {
-                showBanner('warn', 'Busy, try again');
-              } else if (res && res.reason === 'NOT_AUTHORIZED') {
-                showBanner('error', 'Not authorized');
+                showBanner('warn', 'Busy. Try again.');
               } else {
-                showBanner('error', String(res && res.reason));
+                showBanner('error', 'Not checked in: ' + (res && res.reason));
               }
-              search(lastQuery);
+              search();
             })
-            .withFailureHandler(function (error) {
-              failure(error);
-              search(lastQuery);
-            })
-            .apiCheckIn(reservationId);
+            .withFailureHandler(failure)
+            .staffCheckIn(staffKey, reservationId);
         }
 
-        document.getElementById('search-form').addEventListener('submit', function (ev) {
-          ev.preventDefault();
-          hideBanner();
-          search(queryInput.value);
+        queryInput.addEventListener('input', function () {
+          banner.className = '';
+          window.clearTimeout(timer);
+          timer = window.setTimeout(search, 500);
         });
       })();
     </script>

@@ -1,7 +1,7 @@
 # Seatkeeper agent rules
 
-Event admission system on Google Forms + Sheets + Apps Script, notices as Slack DMs. Design owner:
-`docs/design/seatkeeper.md` (wins over this file on design details).
+Event admission system on Slack workflows + Sheets + Apps Script, notices as Slack DMs. Design owner:
+`docs/design/seatkeeper-slack-workflows.md` (wins over this file on design details).
 
 ## Command cap
 

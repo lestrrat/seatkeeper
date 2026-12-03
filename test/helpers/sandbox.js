@@ -6,22 +6,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { createFakeEnv, DEFAULT_SPREADSHEET_ID, DEFAULT_FORM_ID, NAME_ITEM_ID } = require('./fakes.js');
+const { createFakeEnv, DEFAULT_SPREADSHEET_ID } = require('./fakes.js');
 const SeatCore = require('../../src/Core.js');
 
 const SRC_DIR = path.join(__dirname, '..', '..', 'src');
 
-function loadHtmlFiles() {
-  const files = {};
-  for (const name of fs.readdirSync(SRC_DIR).sort()) {
-    if (name.endsWith('.html')) files[name.slice(0, -'.html'.length)] = fs.readFileSync(path.join(SRC_DIR, name), 'utf8');
-  }
-  return files;
-}
-
 function loadSandbox(opts) {
-  const options = { htmlFiles: loadHtmlFiles(), ...(opts || {}) };
-  const { globals, state } = createFakeEnv(options);
+  const { globals, state } = createFakeEnv(opts);
   const ctx = vm.createContext({ ...globals });
   for (const name of fs.readdirSync(SRC_DIR).filter((n) => n.endsWith('.js')).sort()) {
     const filename = path.join(SRC_DIR, name);
@@ -37,8 +28,8 @@ const DEFAULT_CONFIG = {
 };
 
 /**
- * Creates every tab with headers, a Config with `opts.capacity` (default 10), the default form with a name item,
- * deployment properties, and Staff rows for staff@example.com (STAFF) and org@example.com (ORGANIZER).
+ * Creates every tab with headers (including the two connector tabs), a Config with `opts.capacity` (default 10), and
+ * deployment properties.
  */
 function seedDeployment(state, opts) {
   const options = opts || {};
@@ -51,19 +42,12 @@ function seedDeployment(state, opts) {
     ['event_venue', DEFAULT_CONFIG.event_venue],
     ['capacity', String(capacity)],
   ]);
-  state.seedSheet(SeatCore.TABS.RESERVATIONS, [headers('Reservations')]);
-  state.seedSheet(SeatCore.TABS.RESPONSES, [headers('Responses')]);
-  state.seedSheet(SeatCore.TABS.STAFF, [
-    headers('Staff'),
-    ['staff@example.com', 'STAFF', ''],
-    ['org@example.com', 'ORGANIZER', ''],
-  ]);
-  state.seedSheet(SeatCore.TABS.LOG, [headers('Log')]);
-  state.seedForm(DEFAULT_FORM_ID, [{ id: NAME_ITEM_ID, title: 'Full name', type: 'TEXT', required: true }]);
+  for (const tab of ['Reservations', 'Requests', 'Replies', 'Log']) state.seedSheet(tab, [headers(tab)]);
+  for (const kind of ['registration', 'cancel', 'status']) {
+    state.seedSheet(SeatCore.INTAKE[kind].tab, [[...SeatCore.INTAKE[kind].headers]]);
+  }
   Object.assign(state.properties, {
     SPREADSHEET_ID: DEFAULT_SPREADSHEET_ID,
-    FORM_ID: DEFAULT_FORM_ID,
-    NAME_ITEM_ID: String(NAME_ITEM_ID),
     OWNER_EMAIL: 'owner@example.com',
     SLACK_BOT_TOKEN: 'test-bot-token',
   });

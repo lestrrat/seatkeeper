@@ -78,38 +78,9 @@ test('parseConfig reports missing key/value columns with the data-model message'
   assert.throws(() => SeatCore.parseConfig([]), { message: 'Sheet "Config" is missing columns: key, value. Run setup.' });
 });
 
-test('parseStaff normalizes email and role and skips unknown roles and empty emails', () => {
-  const info = SeatCore.parseStaff([
-    { email: ' Staff@Example.com ', role: 'staff', note: '' },
-    { email: 'org@example.com', role: ' Organizer ', note: '' },
-    { email: 'other@example.com', role: 'VOLUNTEER', note: '' },
-    { email: '', role: 'STAFF', note: '' },
-    { email: 'staff@example.com', role: 'STAFF', note: 'dup' },
-  ]);
-  assert.deepEqual(info, { staff: ['staff@example.com'], organizers: ['org@example.com'] });
-});
-
-test('resolveRole covers owner, organizer, staff, unknown, and empty', () => {
-  const info = { staff: ['staff@example.com'], organizers: ['org@example.com'] };
-  const owner = 'owner@example.com';
-  assert.equal(SeatCore.resolveRole('Owner@Example.com', info, owner), 'ORGANIZER');
-  assert.equal(SeatCore.resolveRole('org@example.com', info, owner), 'ORGANIZER');
-  assert.equal(SeatCore.resolveRole(' STAFF@example.com', info, owner), 'STAFF');
-  assert.equal(SeatCore.resolveRole('visitor@example.com', info, owner), null);
-  assert.equal(SeatCore.resolveRole('', info, owner), null);
-  assert.equal(SeatCore.resolveRole(null, info, owner), null);
-  assert.equal(SeatCore.resolveRole('', info, ''), null, 'empty email never matches an empty owner');
-  assert.equal(SeatCore.resolveRole('visitor@example.com', info, null), null);
-  assert.equal(SeatCore.resolveRole('', { staff: [''], organizers: [''] }, ''), null, 'empty email is never a role');
-});
-
-test('parseConfig and parseStaff do not mutate inputs', () => {
+test('parseConfig does not mutate its input', () => {
   const rows = configRows({});
-  const recs = [{ email: 'A@example.com', role: 'staff', note: '' }];
   const rowsCopy = structuredClone(rows);
-  const recsCopy = structuredClone(recs);
   SeatCore.parseConfig(rows);
-  SeatCore.parseStaff(recs);
   assert.deepEqual(rows, rowsCopy);
-  assert.deepEqual(recs, recsCopy);
 });

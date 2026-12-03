@@ -13,7 +13,7 @@ const NOTIFY_FIELDS = ['notifyKind', 'notifyStatus', 'notifyAttempts', 'notifyCl
 
 function reservation(id, ms, notifyStatus, extra) {
   return {
-    reservationId: id, email: id + '@example.com', name: 'Name ' + id, status: 'CONFIRMED', submittedMs: ms,
+    reservationId: id, slackUser: 'U' + id, name: 'Name ' + id, status: 'CONFIRMED', submittedMs: ms,
     createdMs: T0, confirmedMs: T0, cancelledMs: null, cancelledBy: '', checkedInMs: null, checkedInBy: '',
     notifyKind: 'CONFIRMED', notifyStatus, notifyAttempts: 0, notifyClaimedMs: null, notifyLastAttemptMs: null,
     notifyError: '', ...extra,
@@ -50,9 +50,9 @@ test('claimNotifications claims PENDING and stale SENDING rows but not fresh SEN
   ];
   const out = frozen(SeatCore.claimNotifications, list, NOW, { staleMs: STALE, limit: 10 });
   assert.deepEqual(out.claims, [
-    { reservationId: 'stale', email: 'stale@example.com', name: 'Name stale', kind: 'CONFIRMED' },
-    { reservationId: 'p', email: 'p@example.com', name: 'Name p', kind: 'CONFIRMED' },
-    { reservationId: 'noclaim', email: 'noclaim@example.com', name: 'Name noclaim', kind: 'CONFIRMED' },
+    { reservationId: 'stale', slackUser: 'Ustale', name: 'Name stale', kind: 'CONFIRMED' },
+    { reservationId: 'p', slackUser: 'Up', name: 'Name p', kind: 'CONFIRMED' },
+    { reservationId: 'noclaim', slackUser: 'Unoclaim', name: 'Name noclaim', kind: 'CONFIRMED' },
   ]);
   assert.deepEqual(out.dirtyIds, ['stale', 'p', 'noclaim']);
   const res = byId(out.reservations);
@@ -196,22 +196,31 @@ test('slackEscape escapes &, <, > so names cannot inject mentions', () => {
 });
 
 function messageLines(kind, name) {
-  return SeatCore.buildSlackMessage({ reservationId: 'r', email: 'r@example.com', name: name || 'Ada', kind }, config)
+  return SeatCore.buildSlackMessage({ reservationId: 'r', slackUser: 'Ur', name: name || 'Ada', kind }, config)
     .text.split('\n');
 }
 
 test('each template has its title, greeting, required lines, and event footer', () => {
   const expected = {
     CONFIRMED: ['*Confirmed: Team night*',
-      'Your seat is confirmed. At the door, give your name or work email.',
+      'Your seat is confirmed. At the door, give your name.',
       'If you cannot attend, contact the organizers so your seat can go to someone on the waitlist.'],
     WAITLISTED: ['*Waitlisted: Team night*',
       'The event is full and you are on the waitlist. Being on the waitlist does not guarantee admission. ' +
         'We will message you here if a seat opens.'],
     PROMOTED: ['*Confirmed from waitlist: Team night*',
-      'A seat opened and it is now yours. Your seat is confirmed. At the door, give your name or work email.'],
-    CANCELLED: ['*Cancelled: Team night*', 'Your reservation has been cancelled by the organizers.'],
+      'A seat opened and it is now yours. Your seat is confirmed. At the door, give your name.'],
+    CANCELLED: ['*Cancelled: Team night*', 'Your reservation has been cancelled.'],
+    STATUS_CONFIRMED: ['*Status: Team night*',
+      'Your status is CONFIRMED. Your seat is confirmed. At the door, give your name.'],
+    STATUS_WAITLISTED: ['*Status: Team night*',
+      'Your status is WAITLISTED. Being on the waitlist does not guarantee admission.'],
+    STATUS_CHECKED_IN: ['*Status: Team night*', 'Your status is CHECKED_IN.'],
+    STATUS_CANCELLED: ['*Status: Team night*', 'Your reservation is CANCELLED. You can register again.'],
+    STATUS_NO_REGISTRATION: ['*Status: Team night*', 'We have no registration for you.'],
+    CANCEL_REFUSED: ['*Not cancelled: Team night*', 'You are already checked in, so you cannot cancel.'],
   };
+  assert.deepEqual(Object.keys(expected).sort(), Object.keys(SeatCore.NOTIFY_KIND).sort());
   for (const [kind, [title, ...body]] of Object.entries(expected)) {
     assert.deepEqual(messageLines(kind), [
       title, 'Hi Ada,', ...body, 'Event: Team night', 'Date: 2026-12-15 18:00', 'Venue: Hall A',
@@ -221,9 +230,15 @@ test('each template has its title, greeting, required lines, and event footer', 
   assert.throws(() => messageLines('BOGUS'), /Unknown notification kind/);
 });
 
+test('a message with no name greets without one', () => {
+  const lines = SeatCore.buildSlackMessage({ reservationId: 'r', slackUser: 'Ur', name: '',
+    kind: 'STATUS_NO_REGISTRATION' }, config).text.split('\n');
+  assert.equal(lines[1], 'Hi,');
+});
+
 test('buildSlackMessage escapes the name and every event field', () => {
   const evil = { eventName: 'A<b>', eventDate: 'x&y', eventVenue: '<#C1>', capacity: 1 };
-  const text = SeatCore.buildSlackMessage({ reservationId: 'r', email: 'r@example.com', name: '<!channel> & <@U1>',
+  const text = SeatCore.buildSlackMessage({ reservationId: 'r', slackUser: 'Ur', name: '<!channel> & <@U1>',
     kind: 'CONFIRMED' }, evil).text;
   assert.ok(text.includes('Hi &lt;!channel&gt; &amp; &lt;@U1&gt;,'));
   assert.ok(text.startsWith('*Confirmed: A&lt;b&gt;*'));

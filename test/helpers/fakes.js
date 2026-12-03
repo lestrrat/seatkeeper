@@ -1,15 +1,17 @@
 'use strict';
 
+const crypto = require('node:crypto');
+
 // In-memory fakes of the Apps Script services Seatkeeper uses, plus a fake Slack Web API behind UrlFetchApp.
 // Fakes implement only the methods the adapters call; any other method throws `fake: <name> not implemented`.
 // Enforcement (all throwing): Sheet value writes outside the script lock, releasing the lock with unflushed writes,
-// writing a string that starts with `=`, and calling UrlFetchApp.fetch while the lock is held.
+// writing a string that starts with `=`, calling UrlFetchApp.fetch while the lock is held, and any change to a
+// connector-owned intake tab other than writing the header row of an empty one.
 
 const assert = require('node:assert/strict');
 
 const DEFAULT_SPREADSHEET_ID = 'test-spreadsheet-id';
-const DEFAULT_FORM_ID = 'test-form-id';
-const NAME_ITEM_ID = 1001;
+const INTAKE_TABS = ['Registration requests', 'Cancellation requests', 'Status requests'];
 
 // Property names that Node internals (assert, util.inspect, promises) probe on arbitrary objects. Returning a
 // throwing function for these would break test tooling, so they read as undefined.
@@ -78,28 +80,21 @@ function createFakeEnv(opts) {
   const state = {
     spreadsheets: {},
     activeSpreadsheetId: DEFAULT_SPREADSHEET_ID,
-    forms: {},
-    defaultFormId: DEFAULT_FORM_ID,
     properties: {},
     activeEmail: options.activeEmail === undefined ? 'owner@example.com' : options.activeEmail,
     effectiveEmail: options.effectiveEmail === undefined ? 'owner@example.com' : options.effectiveEmail,
     lock: { held: false, busy: false, busyQueue: [], attempts: [], holds: [], unflushed: 0 },
     triggers: [],
     nextTriggerId: 1,
-    nextItemId: 5001,
-    nextFormId: 1,
-    formCreateHidden: [],
-    htmlOutputs: [],
-    htmlFiles: options.htmlFiles || {},
-    ui: { alerts: [], responses: [], menus: [] },
+    ui: { alerts: [], prompts: [], responses: [], menus: [] },
     active: { sheetName: null, rowStart: 2, numRows: 1 },
     consoleLines: [],
     sleeps: [],
+    htmlOutputs: [],
     flushes: 0,
     writeLog: [],
     sheetsDown: false,
-    onGetResponses: null,
-    slack: { users: {}, calls: [], dms: [], overrides: [], onFetch: null },
+    slack: { calls: [], dms: [], overrides: [], onFetch: null },
   };
 
   // == Spreadsheet model ==
@@ -172,8 +167,13 @@ function createFakeEnv(opts) {
     return v === undefined || v === null ? '' : v;
   }
 
+  function refuseIntakeChange(model, what) {
+    if (INTAKE_TABS.includes(model.name)) throw new Error('fake: ' + what + ' on connector tab ' + model.name);
+  }
+
   function recordWrite(model, row, col, numRows, numCols) {
     checkSheetsUp();
+    if (!(row === 1 && numRows === 1 && lastRow(model) === 0)) refuseIntakeChange(model, 'write');
     if (!state.lock.held) throw new Error('write without script lock');
     const w = { sheet: model.name, row, col, numRows, numCols };
     state.lock.holds[state.lock.holds.length - 1].writes.push(w);
@@ -226,6 +226,7 @@ function createFakeEnv(opts) {
       },
       setNumberFormat(fmt) {
         checkSheetsUp();
+        refuseIntakeChange(model, 'format');
         model.numberFormats.push({ row, col, numRows, numCols, format: fmt });
         return this;
       },
@@ -247,12 +248,14 @@ function createFakeEnv(opts) {
       },
       setFrozenRows(n) {
         checkSheetsUp();
+        refuseIntakeChange(model, 'setFrozenRows');
         model.frozenRows = n;
         return this;
       },
       getMaxRows: () => (checkSheetsUp(), model.maxRows),
       insertRowsAfter(afterPosition, howMany) {
         checkSheetsUp();
+        refuseIntakeChange(model, 'insertRowsAfter');
         if (afterPosition < 1 || afterPosition > model.maxRows || howMany < 1) {
           throw new Error('fake: invalid insertRowsAfter ' + afterPosition + ',' + howMany);
         }
@@ -269,6 +272,7 @@ function createFakeEnv(opts) {
       },
       protect() {
         checkSheetsUp();
+        refuseIntakeChange(model, 'protect');
         const p = { type: 'SHEET', warningOnly: false };
         model.protections.push(p);
         return makeProtection(p);
@@ -276,6 +280,7 @@ function createFakeEnv(opts) {
       getConditionalFormatRules: () => (checkSheetsUp(), model.conditionalRules.map(makeConditionalRule)),
       setConditionalFormatRules(rules) {
         checkSheetsUp();
+        refuseIntakeChange(model, 'conditional format');
         model.conditionalRules = rules.map((r) => r.__model);
         return this;
       },
@@ -328,6 +333,10 @@ function createFakeEnv(opts) {
     return fakeObject('Spreadsheet', {
       getId: () => (checkSheetsUp(), ssModel.id),
       getUrl: () => (checkSheetsUp(), ssModel.url),
+      setSpreadsheetTimeZone(tz) {
+        checkSheetsUp();
+        ssModel.timeZone = tz;
+      },
       getSheetByName(name) {
         checkSheetsUp();
         const model = findSheet(ssModel, name);
@@ -362,6 +371,15 @@ function createFakeEnv(opts) {
       state.ui.alerts.push({ args, text: texts.join('\n'), buttons: buttons || null });
       if (state.ui.responses.length) return state.ui.responses.shift();
       return buttons === ButtonSet.YES_NO || buttons === ButtonSet.YES_NO_CANCEL ? Button.NO : Button.OK;
+    },
+    // Records the prompt as an alert; answers with the next queued state.ui.prompts string, else cancels.
+    prompt(title, message, buttons) {
+      state.ui.alerts.push({ args: [title, message], text: title + '\n' + message, buttons });
+      const queued = state.ui.prompts.length ? state.ui.prompts.shift() : null;
+      return fakeObject('PromptResponse', {
+        getSelectedButton: () => (queued === null ? Button.CANCEL : Button.OK),
+        getResponseText: () => queued || '',
+      });
     },
     createMenu(name) {
       const menu = { name, items: [] };
@@ -422,96 +440,6 @@ function createFakeEnv(opts) {
     newConditionalFormatRule: () => (checkSheetsUp(), newConditionalFormatRule()),
   });
 
-  function makeItem(form, item) {
-    return fakeObject('Item', {
-      getId: () => item.id,
-    });
-  }
-
-  function makeFormResponse(form, resp) {
-    return fakeObject('FormResponse', {
-      getId: () => resp.id,
-      getTimestamp: () => new Date(resp.ms),
-      getRespondentEmail: () => resp.email,
-      getItemResponses: () => Object.keys(resp.answers).map((itemId) => {
-        const item = form.items.find((i) => String(i.id) === String(itemId)) ||
-          { id: Number(itemId), title: 'Unknown', type: 'TEXT' };
-        return fakeObject('ItemResponse', {
-          getItem: () => makeItem(form, item),
-          getResponse: () => resp.answers[itemId],
-        });
-      }),
-    });
-  }
-
-  // Form setters record their argument in form.settings under the setter name.
-  const FORM_SETTERS = ['setTitle', 'setDescription', 'setRequireLogin', 'setEmailCollectionType', 'setCollectEmail',
-    'setAllowResponseEdits', 'setLimitOneResponsePerUser', 'setShowLinkToRespondAgain', 'setPublishingSummary',
-    'setConfirmationMessage'];
-
-  function makeForm(form) {
-    const api = {
-      getId: () => form.id,
-      getItems: () => form.items.map((i) => makeItem(form, i)),
-      getResponses() {
-        const snapshot = form.responses.map((r) => makeFormResponse(form, r));
-        if (typeof state.onGetResponses === 'function') state.onGetResponses();
-        return snapshot;
-      },
-      addTextItem() {
-        const item = { id: state.nextItemId++, title: '', type: 'TEXT', required: false };
-        form.items.push(item);
-        const itemApi = fakeObject('TextItem', {
-          getId: () => item.id,
-          setTitle(t) {
-            item.title = t;
-            return itemApi;
-          },
-          setRequired(v) {
-            item.required = v;
-            return itemApi;
-          },
-        });
-        return itemApi;
-      },
-      getPublishedUrl: () => 'https://forms.example.com/' + form.id + '/viewform',
-      shortenFormUrl(url) {
-        if (url !== 'https://forms.example.com/' + form.id + '/viewform') throw new Error('fake: unexpected URL');
-        return 'https://forms.example.com/s/' + form.id;
-      },
-    };
-    for (const name of FORM_SETTERS) {
-      api[name] = function (v) {
-        form.settings[name] = v;
-        return proxy;
-      };
-    }
-    const proxy = fakeObject('Form', api, form.hidden);
-    return proxy;
-  }
-
-  function ensureForm(id) {
-    if (!state.forms[id]) {
-      state.forms[id] = { id, items: [], responses: [], settings: {}, hidden: [] };
-    }
-    return state.forms[id];
-  }
-
-  const FormApp = fakeObject('FormApp', {
-    EmailCollectionType: Object.freeze({ DO_NOT_COLLECT: 'DO_NOT_COLLECT', VERIFIED: 'VERIFIED',
-      RESPONDER_INPUT: 'RESPONDER_INPUT' }),
-    openById(id) {
-      if (!state.forms[id]) throw new Error('fake: no form with id ' + id);
-      return makeForm(state.forms[id]);
-    },
-    create(title) {
-      const form = ensureForm('created-form-' + state.nextFormId++);
-      form.createdTitle = title;
-      form.hidden = (state.formCreateHidden || []).slice();
-      return makeForm(form);
-    },
-  });
-
   function makeHttpResponse(code, headers, body) {
     const text = typeof body === 'string' ? body : JSON.stringify(body);
     return fakeObject('HTTPResponse', {
@@ -534,11 +462,6 @@ function createFakeEnv(opts) {
       return makeHttpResponse(200, {}, { ok: false, error: 'invalid_auth' });
     }
     const payload = call.payload || {};
-    if (call.apiMethod === 'users.lookupByEmail') {
-      const id = state.slack.users[String(payload.email || '').toLowerCase()];
-      if (id) return makeHttpResponse(200, {}, { ok: true, user: { id } });
-      return makeHttpResponse(200, {}, { ok: false, error: 'users_not_found' });
-    }
     if (call.apiMethod === 'chat.postMessage') {
       state.slack.dms.push({ channel: payload.channel, text: payload.text });
       return makeHttpResponse(200, {}, { ok: true, channel: payload.channel, ts: '1.0' });
@@ -617,10 +540,14 @@ function createFakeEnv(opts) {
     sleep(ms) {
       state.sleeps.push(ms);
     },
+    getUuid: () => crypto.randomUUID(),
+    DigestAlgorithm: Object.freeze({ SHA_256: 'SHA_256' }),
+    // Apps Script returns signed bytes.
+    computeDigest: (algorithm, value) => Array.from(new Int8Array(crypto.createHash('sha256').update(value).digest())),
+    base64Encode: (bytes) => Buffer.from(Int8Array.from(bytes).buffer).toString('base64'),
   });
 
-  function makeHtmlOutput(content) {
-    const out = { content, title: null, metaTags: [] };
+  function makeHtmlOutput(out) {
     state.htmlOutputs.push(out);
     const api = fakeObject('HtmlOutput', {
       setTitle(t) {
@@ -636,19 +563,14 @@ function createFakeEnv(opts) {
   }
 
   const HtmlService = fakeObject('HtmlService', {
-    createHtmlOutput: (html) => makeHtmlOutput(String(html)),
+    createHtmlOutput: (html) => makeHtmlOutput({ content: String(html), title: null, metaTags: [] }),
     createTemplateFromFile(name) {
-      if (!Object.prototype.hasOwnProperty.call(state.htmlFiles, name)) {
-        throw new Error('fake: no HTML file ' + name);
-      }
+      if (name !== 'CheckIn') throw new Error('fake: no HTML file ' + name);
       const template = {
         evaluate() {
-          const vars = {};
-          for (const k of Object.keys(template)) if (k !== 'evaluate') vars[k] = template[k];
-          const out = makeHtmlOutput(state.htmlFiles[name]);
-          state.htmlOutputs[state.htmlOutputs.length - 1].template = name;
-          state.htmlOutputs[state.htmlOutputs.length - 1].vars = vars;
-          return out;
+          const vars = { ...template };
+          delete vars.evaluate;
+          return makeHtmlOutput({ template: name, vars, title: null, metaTags: [] });
         },
       };
       return template;
@@ -677,11 +599,6 @@ function createFakeEnv(opts) {
     },
     newTrigger(handler) {
       return fakeObject('TriggerBuilder', {
-        forForm(key) {
-          return fakeObject('FormTriggerBuilder', {
-            onFormSubmit: () => triggerCreator({ handler, type: 'FORM_SUBMIT', sourceId: String(key) }),
-          });
-        },
         timeBased() {
           return fakeObject('ClockTriggerBuilder', {
             everyMinutes: (n) => triggerCreator({ handler, type: 'CLOCK', everyMinutes: n }),
@@ -699,8 +616,9 @@ function createFakeEnv(opts) {
   const Logger = fakeObject('Logger', { log: logLine });
 
   const globals = {
-    SpreadsheetApp, FormApp, UrlFetchApp, Session, LockService, PropertiesService, Utilities, HtmlService,
-    ScriptApp, Logger, console: consoleFake,
+    SpreadsheetApp, UrlFetchApp, Session, LockService, PropertiesService, Utilities, HtmlService,
+    ScriptApp, Logger,
+    console: consoleFake,
   };
 
   // == Seed helpers (bypass enforcement) ==
@@ -719,19 +637,13 @@ function createFakeEnv(opts) {
     return model ? model.data : null;
   };
 
-  state.seedForm = function seedForm(id, items) {
-    const form = ensureForm(id || state.defaultFormId);
-    if (items) form.items = items.map((i) => ({ ...i }));
-    return form;
-  };
-
-  state.seedResponse = function seedResponse(r) {
-    const form = ensureForm(r.formId || state.defaultFormId);
-    const answers = {};
-    if (r.name !== undefined) answers[String(r.itemId || NAME_ITEM_ID)] = r.name;
-    form.responses.push({ id: r.id, ms: r.ms, email: r.email, answers });
-    if (r.slack !== false && r.email) state.slack.users[String(r.email).toLowerCase()] = 'U' + r.id;
-    return form;
+  // Appends one row as the Slack connector would: outside the script lock, bypassing enforcement.
+  state.appendRequest = function appendRequest(kind, values) {
+    const name = INTAKE_TABS[['registration', 'cancel', 'status'].indexOf(kind)];
+    const model = findSheet(ensureSpreadsheet(state.activeSpreadsheetId), name);
+    model.data.push(values.slice());
+    model.maxRows = Math.max(model.maxRows, model.data.length);
+    return model.data.length;
   };
 
   state.addTrigger = function addTrigger(t) {
@@ -768,4 +680,4 @@ function assertSecretAbsent(state, secret) {
   if (places.length) assert.fail('secret found in ' + places.slice(0, 10).join(', '));
 }
 
-module.exports = { createFakeEnv, assertSecretAbsent, fakeObject, DEFAULT_SPREADSHEET_ID, DEFAULT_FORM_ID, NAME_ITEM_ID };
+module.exports = { createFakeEnv, assertSecretAbsent, fakeObject, DEFAULT_SPREADSHEET_ID, INTAKE_TABS };
