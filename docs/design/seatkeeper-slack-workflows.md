@@ -151,6 +151,7 @@ through a real workflow. The user also reported that the cancellation workflow h
 - Registration rows have been observed from one user only. Other users' locale or time zone settings are untested.
 - No status workflow row has been observed.
 - No menu action, promotion, or retry has been observed.
-- The check-in page has not been opened on a real deployment.
+- The user reported that scanning a staff QR code opened a working check-in page on a real deployment. The check-in
+  page check in the runbook has not been completed step by step.
 
 `docs/verification.md` is the runbook that checks these.
