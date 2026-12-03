@@ -57,9 +57,9 @@ registrations wait unprocessed until you fix the value. Nothing is lost.
 
 - **Self-service cancellation:** the cancellation workflow cancels the runner's confirmed or waitlisted reservation.
   A checked-in attendee gets a refusal message.
-- **Check-in at the door:** staff open their personal link, search a name, and tap **Check in**. See
+- **Check-in at the door:** run Seatkeeper → Open check-in. Staff then open their personal link, search a name, and tap **Check in**. See
   [`docs/HOWTO.md`](docs/HOWTO.md#8-set-up-the-check-in-page).
-- **After the event:** remove the staff links and
+- **After the event:** run Seatkeeper → Close check-in, remove the staff links, and
   [close the check-in page](docs/HOWTO.md#close-the-check-in-page).
 - **Check-in and cancellation from the Sheet:** select one row in `Reservations` and run Seatkeeper → Check in
   selected reservation or Cancel selected reservation. Cancelling a confirmed attendee promotes the oldest

@@ -10,12 +10,13 @@
       button { margin-top: 12px; padding: 6px 14px; }
       #error { color: #a61c00; margin-top: 8px; }
       #result { display: none; }
+      #qr { display: block; margin: 0 auto; max-width: 100%; }
     </style>
   </head>
   <body>
     <form id="form">
       <label>Check-in page address, ending in /exec
-        <input id="url" type="url" value="<?= savedUrl ?>" required>
+        <input id="url" type="url" value="<?= pageUrl ?>" required>
       </label>
       <label>Name of the staff member
         <input id="name" type="text" maxlength="40" required>
@@ -24,8 +25,10 @@
     </form>
     <div id="error" role="alert"></div>
     <div id="result">
-      <p>Copy this link now. It is not shown again. Send it to that person only.</p>
-      <textarea id="link" rows="5" readonly></textarea>
+      <p>The staff member can scan this with their phone camera, or you can send them the link. It is not shown
+        again. Show or send it to that person only.</p>
+      <canvas id="qr" role="img" aria-label="QR code of the staff link"></canvas>
+      <textarea id="link" rows="4" readonly></textarea>
       <button id="copy" type="button">Copy</button>
     </div>
 
@@ -45,6 +48,23 @@
           }).join('');
         }
 
+        // Draws the rows of '0' and '1' with the four-module white margin that scanners need.
+        function drawQr(rows) {
+          var scale = 5;
+          var margin = 4;
+          var canvas = document.getElementById('qr');
+          canvas.width = canvas.height = (rows.length + 2 * margin) * scale;
+          var context = canvas.getContext('2d');
+          context.fillStyle = '#fff';
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.fillStyle = '#000';
+          rows.forEach(function (row, y) {
+            for (var x = 0; x < row.length; x++) {
+              if (row.charAt(x) === '1') context.fillRect((x + margin) * scale, (y + margin) * scale, scale, scale);
+            }
+          });
+        }
+
         function fail(message) {
           create.disabled = false;
           error.textContent = message;
@@ -59,6 +79,7 @@
               if (!res.ok) return fail(res.message);
               form.style.display = 'none';
               link.value = res.link;
+              drawQr(res.qr);
               document.getElementById('result').style.display = 'block';
               link.select();
             })

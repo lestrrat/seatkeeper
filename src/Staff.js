@@ -7,6 +7,30 @@ var STAFF_NAME_MAX_ = 40;
 var STAFF_KEY_RE_ = /^[0-9a-f]{64}$/;
 var CHECKIN_URL_RE_ = /^https:\/\/script\.google\.com\/[A-Za-z0-9_\-.\/]+\/exec$/;
 
+// The page stays closed until the owner opens it from the menu.
+function isCheckinOpen_() {
+  return getProp_('CHECKIN_OPEN') === 'true';
+}
+
+function setCheckinOpen_(open, actor) {
+  withScriptLock_(LOCK_MS_.INTERACTIVE, function () {
+    setProp_('CHECKIN_OPEN', open ? 'true' : 'false');
+    var action = open ? 'CHECKIN_OPEN' : 'CHECKIN_CLOSE';
+    appendLog_(openSpreadsheet_(), actor, [{ action: action, reservationId: '', detail: '' }], nowMs_());
+  });
+}
+
+// null when `key` may use the page now, else the reason. An invalid key never learns whether check-in is open.
+function staffRefusal_(key) {
+  if (staffNameForKey_(key) === null) return 'NOT_AUTHORIZED';
+  return isCheckinOpen_() ? null : 'CLOSED';
+}
+
+// The published page's address, which scripts/deploy-checkin.js records in DeployedUrl.js, or '' when it did not.
+function deployedCheckinUrl_() {
+  return typeof DeployedCheckin === 'undefined' ? '' : DeployedCheckin.url;
+}
+
 function readStaff_() {
   return JSON.parse(getProp_('STAFF_KEYS') || '{}');
 }

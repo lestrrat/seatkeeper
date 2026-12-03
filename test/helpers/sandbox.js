@@ -14,7 +14,7 @@ const SRC_DIR = path.join(__dirname, '..', '..', 'src');
 function loadSandbox(opts) {
   const { globals, state } = createFakeEnv(opts);
   const ctx = vm.createContext({ ...globals });
-  for (const name of fs.readdirSync(SRC_DIR).filter((n) => n.endsWith('.js')).sort()) {
+  for (const name of fs.readdirSync(SRC_DIR).filter((n) => n.endsWith('.js') && n !== 'DeployedUrl.js').sort()) {
     const filename = path.join(SRC_DIR, name);
     vm.runInContext(fs.readFileSync(filename, 'utf8'), ctx, { filename });
   }

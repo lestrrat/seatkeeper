@@ -11,6 +11,8 @@ function onOpen(e) {
       .addItem('Cancel selected reservation', 'menuCancelSelected')
       .addItem('Retry failed Slack messages', 'menuRetryFailed')
       .addSeparator()
+      .addItem('Open check-in', 'menuOpenCheckin')
+      .addItem('Close check-in', 'menuCloseCheckin')
       .addItem('Add check-in link', 'menuAddStaffLink')
       .addItem('Remove check-in link', 'menuRemoveStaffLink')
       .addSeparator()
@@ -35,8 +37,12 @@ function onTimerTrigger(e) {
 // shows nothing about the event.
 function doGet(e) {
   var key = e && e.parameter ? e.parameter.k : undefined;
-  if (staffNameForKey_(key) === null) {
-    return HtmlService.createHtmlOutput('<p>This check-in link is not valid.</p>').setTitle('Seatkeeper');
+  var refusal = staffRefusal_(key);
+  if (refusal !== null) {
+    var text = refusal === 'CLOSED' ? 'Check-in is not open. Reload this page after it opens.'
+      : 'This check-in link is not valid.';
+    return HtmlService.createHtmlOutput('<p>' + text + '</p>').setTitle('Seatkeeper')
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1');
   }
   var template = HtmlService.createTemplateFromFile('CheckIn');
   template.staffKey = key;
@@ -48,14 +54,16 @@ function doGet(e) {
 }
 
 function staffSearch(key, query) {
-  if (staffNameForKey_(key) === null) return { ok: false, reason: 'NOT_AUTHORIZED' };
+  var refusal = staffRefusal_(key);
+  if (refusal !== null) return { ok: false, reason: refusal };
   var records = readTable_(openSpreadsheet_(), SeatCore.TABS.RESERVATIONS).records;
   return { ok: true, results: SeatCore.searchRoster(records, query) };
 }
 
 function staffCheckIn(key, reservationId) {
+  var refusal = staffRefusal_(key);
+  if (refusal !== null) return { ok: false, reason: refusal };
   var name = staffNameForKey_(key);
-  if (name === null) return { ok: false, reason: 'NOT_AUTHORIZED' };
   var result;
   try {
     result = checkIn_(String(reservationId), 'staff:' + name);
@@ -73,15 +81,25 @@ function staffCheckIn(key, reservationId) {
   };
 }
 
+function menuOpenCheckin() {
+  setCheckinOpen_(true, requireOwner_());
+  SpreadsheetApp.getUi().alert('Check-in is open. Staff links work until you run Seatkeeper → Close check-in.');
+}
+
+function menuCloseCheckin() {
+  setCheckinOpen_(false, requireOwner_());
+  SpreadsheetApp.getUi().alert('Check-in is closed. Staff links are kept and work again after you open it.');
+}
+
 // Opens the dialog that creates a staff key in the owner's browser.
 function menuAddStaffLink() {
   requireOwner_();
   var template = HtmlService.createTemplateFromFile('AddLink');
-  template.savedUrl = getProp_('CHECKIN_URL') || '';
-  SpreadsheetApp.getUi().showModalDialog(template.evaluate().setWidth(480).setHeight(360), 'Add check-in link');
+  template.pageUrl = deployedCheckinUrl_();
+  SpreadsheetApp.getUi().showModalDialog(template.evaluate().setWidth(480).setHeight(640), 'Add check-in link');
 }
 
-// Called by the AddLink dialog. Stores the page address and the hash of `key`, and returns the staff link.
+// Called by the AddLink dialog. Stores the hash of `key`, and returns the staff link and its QR code.
 function addStaffLink(name, url, key) {
   var actor = requireOwner_();
   var address = String(url).trim();
@@ -98,8 +116,8 @@ function addStaffLink(name, url, key) {
     };
     return { ok: false, message: messages[added.reason] };
   }
-  setProp_('CHECKIN_URL', address);
-  return { ok: true, link: address + '?k=' + key };
+  var link = address + '?k=' + key;
+  return { ok: true, link: link, qr: SeatQr.encode(link) };
 }
 
 function menuRemoveStaffLink() {

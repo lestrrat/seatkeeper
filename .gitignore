@@ -1,3 +1,4 @@
 .clasp.json
+src/DeployedUrl.js
 node_modules/
 .tmp/

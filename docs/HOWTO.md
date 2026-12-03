@@ -196,18 +196,22 @@ Staff check attendees in from a web page on their phones. They need no Google or
 1. Publish the page from the project root:
 
    ```
-   npx --yes @google/clasp@3 push --force
-   npx --yes @google/clasp@3 create-deployment --description "check-in"
+   node scripts/deploy-checkin.js
    ```
 
-2. In the Apps Script editor, open **Deploy → Manage deployments** and copy the web app URL, which ends in `/exec`.
-3. In the Sheet, refresh, then run **Seatkeeper → Add check-in link**. Paste the URL the first time (it is filled in
-   afterwards), enter the staff member's name, and click **Create link**.
-4. Click **Copy** and send the link to that person only. It is not shown again. Your browser creates the random key
-   in the link.
+   The script uploads the code, creates the "check-in" deployment or updates it, and records the page's address in
+   `src/DeployedUrl.js`. Git ignores that file.
+2. In the Sheet, refresh, then run **Seatkeeper → Add check-in link**. The address box is filled in. Enter the staff
+   member's name and click **Create link**. If the box is blank, run step 1 from this checkout first.
+3. Let that person scan the QR code with their phone camera, or click **Copy** and send them the link. Neither is
+   shown again. Your browser creates the random key in the link.
 
 Anyone who has a link can search attendee names and check people in. Run **Seatkeeper → Remove check-in link** to
 cancel one at once, and remove all of them after the event.
+
+Check-in starts closed. Run **Seatkeeper → Open check-in** when the doors open, and **Seatkeeper → Close check-in**
+when you are done. While it is closed, a valid link shows only "Check-in is not open", and no redeploy is needed to
+switch. Links stay valid.
 
 At the door, staff open their link, type at least 2 characters of a name, and tap **Check in**. Only confirmed
 reservations have that button.
@@ -224,8 +228,8 @@ Removing a staff link blocks that person only. To take the page itself offline:
 You can also run `npx --yes @google/clasp@3 list-deployments` to find the deployment ID, then
 `npx --yes @google/clasp@3 delete-deployment <deployment ID>`. The Sheet, the workflows, and the timer keep working.
 
-To open the page again, repeat the numbered steps at the start of section 8. It gets a new address, so remove the
-old staff links, add new ones, and replace the address in the **Add check-in link** window.
+To open the page again, run `node scripts/deploy-checkin.js`. The page gets a new address, so remove the old staff
+links and add new ones.
 
 ## 9. Run the event
 
@@ -244,12 +248,8 @@ npx --yes @google/clasp@3 push --force
 ```
 
 Then run **Seatkeeper → Run setup**, which adds any new tabs and columns. A timer run between the two steps can log an
-error. The check-in page keeps serving the old code until you also update its deployment. Find the deployment ID with
-`list-deployments`, then run:
-
-```
-npx --yes @google/clasp@3 update-deployment <deployment ID>
-```
+error. The check-in page keeps serving the old code until you also run `node scripts/deploy-checkin.js`. That keeps
+the page's address, so staff links keep working.
 
 ## Troubleshooting
 
@@ -262,6 +262,6 @@ npx --yes @google/clasp@3 update-deployment <deployment ID>
 | `FAILED` with `invalid_auth` or `missing_scope` | fix the token or scopes, reinstall the app if you changed scopes, then retry |
 | `REJECTED` with `started_at is not a recognised time` | set the time variable's format to **UTC compact** |
 | a phone shows a Google error instead of the check-in page | open the link in a private browser window; being signed in to several Google accounts can cause this |
-| the check-in link has the wrong web address | remove the link, add it again, and correct the address in the window |
+| a check-in link opens a Google sign-in or error page | its address is wrong: run `node scripts/deploy-checkin.js`, remove the link, and add it again |
 | no immediate reply from a workflow | check the **Send a message to a person** step and publish again |
 | no DM and no `FAILED` row | check that the request tab has the row and read the newest `Log` rows |

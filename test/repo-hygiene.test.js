@@ -12,7 +12,9 @@ const { execFileSync } = require('node:child_process');
 
 const ROOT = path.join(__dirname, '..');
 const SELF = path.relative(ROOT, __filename).split(path.sep).join('/');
-const SCAN_ROOTS = ['src', 'test', 'docs', 'README.md', 'CLAUDE.md'];
+const SCAN_ROOTS = ['src', 'scripts', 'test', 'docs', 'README.md', 'CLAUDE.md'];
+// Local deployment output that holds a real ID. It must stay gitignored and untracked.
+const LOCAL_FILES = ['.clasp.json', 'src/DeployedUrl.js'];
 const ALLOWED_EMAIL_DOMAINS = new Set(['example.com', 'example.org']);
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+\.)+[A-Za-z]{2,}/g;
@@ -83,7 +85,7 @@ test('scanner skips long-token and Slack-token checks for this file only', () =>
 });
 
 test('tracked text contains no company identifiers or credentials', () => {
-  const files = SCAN_ROOTS.flatMap(listFiles);
+  const files = SCAN_ROOTS.flatMap(listFiles).filter((f) => !LOCAL_FILES.includes(f));
   assert.ok(files.length > 0, 'scan found files');
   const problems = [];
   for (const rel of files) {
@@ -92,9 +94,11 @@ test('tracked text contains no company identifiers or credentials', () => {
   assert.deepEqual(problems, []);
 });
 
-test('.clasp.json is gitignored and not tracked', () => {
+test('local deployment files are gitignored and not tracked', () => {
   const ignore = fs.readFileSync(path.join(ROOT, '.gitignore'), 'utf8').split(/\r?\n/).map((l) => l.trim());
-  assert.ok(ignore.includes('.clasp.json'), '.gitignore lists .clasp.json');
-  const tracked = execFileSync('git', ['ls-files', '.clasp.json'], { cwd: ROOT, encoding: 'utf8' });
-  assert.equal(tracked.trim(), '');
+  for (const file of LOCAL_FILES) {
+    assert.ok(ignore.includes(file), '.gitignore lists ' + file);
+    const tracked = execFileSync('git', ['ls-files', file], { cwd: ROOT, encoding: 'utf8' });
+    assert.equal(tracked.trim(), '', file + ' is not tracked');
+  }
 });
