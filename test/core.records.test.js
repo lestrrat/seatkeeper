@@ -27,6 +27,7 @@ test('constants have values equal to their keys', () => {
   assert.deepEqual(SeatCore.LIMITS, {
     SENDING_STALE_MS: 600000, SLACK_MIN_INTERVAL_MS: 1800, SEND_HARD_STOP_MS: 240000,
     SLACK_DEFAULT_RETRY_AFTER_SEC: 60, NAME_MAX_LEN: 200, ERROR_MAX_LEN: 500,
+    SEARCH_MIN_LEN: 2, SEARCH_LIMIT: 20,
   });
   assert.deepEqual([...SeatCore.SLACK_FATAL_ERRORS], [
     'invalid_auth', 'not_authed', 'token_revoked', 'token_expired', 'account_inactive', 'missing_scope',

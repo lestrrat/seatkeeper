@@ -41,7 +41,7 @@ test('requireOwner_ throws when OWNER_EMAIL is unset, even for an empty active e
   assert.throws(() => ctx.requireOwner_(), { message: 'NOT_AUTHORIZED' });
 });
 
-test('isTrustedTriggerCall_: matching triggerUid, unknown uid + visitor, empty email, owner', () => {
+test('isTrustedTriggerCall_: matching triggerUid, unknown uid + visitor, unknown user, owner', () => {
   const { ctx, state } = setup();
   const trig = state.addTrigger({ handler: 'onTimerTrigger' });
   state.activeEmail = 'visitor@example.com';
@@ -51,7 +51,7 @@ test('isTrustedTriggerCall_: matching triggerUid, unknown uid + visitor, empty e
   assert.equal(ctx.isTrustedTriggerCall_(undefined), false);
   assert.equal(ctx.isTrustedTriggerCall_({}), false);
   state.activeEmail = '';
-  assert.equal(ctx.isTrustedTriggerCall_({ triggerUid: 'trigger-unknown' }), true);
+  assert.equal(ctx.isTrustedTriggerCall_({ triggerUid: 'trigger-unknown' }), false);
   state.activeEmail = 'Owner@Example.com';
   assert.equal(ctx.isTrustedTriggerCall_(undefined), true);
   delete state.properties.OWNER_EMAIL;

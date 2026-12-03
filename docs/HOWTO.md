@@ -189,16 +189,53 @@ Rules for all three:
 Compare `submitted_at` in `Reservations` with the UTC time at which you ran the registration workflow. They must match.
 `docs/verification.md` lists the full set of checks.
 
-## 8. Run the event
+## 8. Set up the check-in page
+
+Staff check attendees in from a web page on their phones. They need no Google or Slack sign-in, only their own link.
+
+1. Publish the page from the project root:
+
+   ```
+   npx --yes @google/clasp@3 push --force
+   npx --yes @google/clasp@3 create-deployment --description "check-in"
+   ```
+
+2. In the Apps Script editor, open **Deploy → Manage deployments** and copy the web app URL, which ends in `/exec`.
+3. In the Sheet, refresh, then run **Seatkeeper → Add check-in link**. Paste the URL the first time, then enter the
+   staff member's name.
+4. Copy the link from the popup and send it to that person only. It is not shown again.
+
+Anyone who has a link can search attendee names and check people in. Run **Seatkeeper → Remove check-in link** to
+cancel one at once, and remove all of them after the event.
+
+At the door, staff open their link, type at least 2 characters of a name, and tap **Check in**. Only confirmed
+reservations have that button.
+
+### Close the check-in page
+
+Removing a staff link blocks that person only. To take the page itself offline:
+
+1. In the Sheet, open **Extensions → Apps Script**.
+2. Click **Deploy → Manage deployments**.
+3. Select the "check-in" deployment and click the archive button.
+4. Click **Done**.
+
+You can also run `npx --yes @google/clasp@3 list-deployments` to find the deployment ID, then
+`npx --yes @google/clasp@3 delete-deployment <deployment ID>`. The Sheet, the workflows, and the timer keep working.
+
+To open the page again, repeat the numbered steps at the start of section 8. It gets a new address, so delete the
+`CHECKIN_URL` entry under **Project Settings → Script properties**, remove the old staff links, and add new ones.
+
+## 9. Run the event
 
 `Reservations` is the master list. The three request tabs are incoming queues, and `Requests` records what happened to
 each incoming row.
 
 - To check someone in, select their row in `Reservations` and run **Seatkeeper → Check in selected reservation**.
 - To cancel for someone, select their row and run **Seatkeeper → Cancel selected reservation**.
-- Only the owner can use the menu.
+- Only the owner can use the menu. Staff use the check-in page.
 
-## 9. Update the code
+## 10. Update the code
 
 ```
 git pull
@@ -206,7 +243,12 @@ npx --yes @google/clasp@3 push --force
 ```
 
 Then run **Seatkeeper → Run setup**, which adds any new tabs and columns. A timer run between the two steps can log an
-error.
+error. The check-in page keeps serving the old code until you also update its deployment. Find the deployment ID with
+`list-deployments`, then run:
+
+```
+npx --yes @google/clasp@3 update-deployment <deployment ID>
+```
 
 ## Troubleshooting
 
@@ -218,5 +260,7 @@ error.
 | `notify_status` `FAILED` with `token_missing` | add `SLACK_BOT_TOKEN`, then run **Seatkeeper → Retry failed Slack messages** |
 | `FAILED` with `invalid_auth` or `missing_scope` | fix the token or scopes, reinstall the app if you changed scopes, then retry |
 | `REJECTED` with `started_at is not a recognised time` | set the time variable's format to **UTC compact** |
+| a phone shows a Google error instead of the check-in page | open the link in a private browser window; being signed in to several Google accounts can cause this |
+| the check-in link has the wrong web address | delete the `CHECKIN_URL` Script Property, remove the link, and add it again |
 | no immediate reply from a workflow | check the **Send a message to a person** step and publish again |
 | no DM and no `FAILED` row | check that the request tab has the row and read the newest `Log` rows |

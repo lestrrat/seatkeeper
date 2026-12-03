@@ -1,5 +1,7 @@
 'use strict';
 
+const crypto = require('node:crypto');
+
 // In-memory fakes of the Apps Script services Seatkeeper uses, plus a fake Slack Web API behind UrlFetchApp.
 // Fakes implement only the methods the adapters call; any other method throws `fake: <name> not implemented`.
 // Enforcement (all throwing): Sheet value writes outside the script lock, releasing the lock with unflushed writes,
@@ -84,10 +86,11 @@ function createFakeEnv(opts) {
     lock: { held: false, busy: false, busyQueue: [], attempts: [], holds: [], unflushed: 0 },
     triggers: [],
     nextTriggerId: 1,
-    ui: { alerts: [], responses: [], menus: [] },
+    ui: { alerts: [], prompts: [], responses: [], menus: [] },
     active: { sheetName: null, rowStart: 2, numRows: 1 },
     consoleLines: [],
     sleeps: [],
+    htmlOutputs: [],
     flushes: 0,
     writeLog: [],
     sheetsDown: false,
@@ -369,6 +372,15 @@ function createFakeEnv(opts) {
       if (state.ui.responses.length) return state.ui.responses.shift();
       return buttons === ButtonSet.YES_NO || buttons === ButtonSet.YES_NO_CANCEL ? Button.NO : Button.OK;
     },
+    // Records the prompt as an alert; answers with the next queued state.ui.prompts string, else cancels.
+    prompt(title, message, buttons) {
+      state.ui.alerts.push({ args: [title, message], text: title + '\n' + message, buttons });
+      const queued = state.ui.prompts.length ? state.ui.prompts.shift() : null;
+      return fakeObject('PromptResponse', {
+        getSelectedButton: () => (queued === null ? Button.CANCEL : Button.OK),
+        getResponseText: () => queued || '',
+      });
+    },
     createMenu(name) {
       const menu = { name, items: [] };
       state.ui.menus.push(menu);
@@ -528,6 +540,41 @@ function createFakeEnv(opts) {
     sleep(ms) {
       state.sleeps.push(ms);
     },
+    getUuid: () => crypto.randomUUID(),
+    DigestAlgorithm: Object.freeze({ SHA_256: 'SHA_256' }),
+    // Apps Script returns signed bytes.
+    computeDigest: (algorithm, value) => Array.from(new Int8Array(crypto.createHash('sha256').update(value).digest())),
+    base64Encode: (bytes) => Buffer.from(Int8Array.from(bytes).buffer).toString('base64'),
+  });
+
+  function makeHtmlOutput(out) {
+    state.htmlOutputs.push(out);
+    const api = fakeObject('HtmlOutput', {
+      setTitle(t) {
+        out.title = t;
+        return api;
+      },
+      addMetaTag(name, value) {
+        out.metaTags.push({ name, value });
+        return api;
+      },
+    });
+    return api;
+  }
+
+  const HtmlService = fakeObject('HtmlService', {
+    createHtmlOutput: (html) => makeHtmlOutput({ content: String(html), title: null, metaTags: [] }),
+    createTemplateFromFile(name) {
+      if (name !== 'CheckIn') throw new Error('fake: no HTML file ' + name);
+      const template = {
+        evaluate() {
+          const vars = { ...template };
+          delete vars.evaluate;
+          return makeHtmlOutput({ template: name, vars, title: null, metaTags: [] });
+        },
+      };
+      return template;
+    },
   });
 
   function makeTrigger(t) {
@@ -569,7 +616,8 @@ function createFakeEnv(opts) {
   const Logger = fakeObject('Logger', { log: logLine });
 
   const globals = {
-    SpreadsheetApp, UrlFetchApp, Session, LockService, PropertiesService, Utilities, ScriptApp, Logger,
+    SpreadsheetApp, UrlFetchApp, Session, LockService, PropertiesService, Utilities, HtmlService,
+    ScriptApp, Logger,
     console: consoleFake,
   };
 

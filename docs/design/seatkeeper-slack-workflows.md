@@ -9,7 +9,7 @@ project. A Slack workspace with Workflow Builder and its Google Sheets connector
 
 The v1 document still describes the promotion, cancellation, check-in, column mapping, Slack error classification, and
 one-notice-at-a-time sender rules. Its Google Form, email identity, staff roles, ingest throttle, settle window, and
-web app no longer exist.
+signed-in web app no longer exist; check-in now uses personal links.
 
 ## Request workflows
 
@@ -119,7 +119,11 @@ message that Slack had already delivered.
 ## Check-in and organizer operations
 
 The owner checks in, cancels, and retries from the Sheet's **Seatkeeper** menu, through the locked service functions.
-There is no web app. A staff check-in page and staff authorization are not designed.
+Staff check in on a web page (`doGet`, `CheckIn.html`). The web app runs as the owner and admits anonymous visitors,
+because a personal account cannot reliably identify another visitor. Each staff member has a link with a random key.
+Script Property `STAFF_KEYS` stores only each key's hash. `staffSearch` returns names, statuses, and times, never Slack
+member IDs. `staffCheckIn` records `staff:<name>` as the actor. Anyone who holds a link has that staff member's access
+until the owner removes it.
 
 ## Public functions
 
@@ -128,6 +132,8 @@ There is no web app. A staff check-in page and staff authorization are not desig
 | `onOpen` | none; it only adds the menu |
 | `onTimerTrigger` | `isTrustedTriggerCall_` |
 | `menuCheckInSelected`, `menuCancelSelected`, `menuRetryFailed`, `menuCheckSlack` | `requireOwner_` |
+| `doGet`, `staffSearch`, `staffCheckIn` | `staffNameForKey_` |
+| `menuAddStaffLink`, `menuRemoveStaffLink` | `requireOwner_` |
 | `setup` | the first run records the active user as owner; later runs require that owner |
 
 ## Verification against real services
@@ -139,5 +145,6 @@ through a real workflow. The user also reported that the cancellation workflow h
 - Registration rows have been observed from one user only. Other users' locale or time zone settings are untested.
 - No status workflow row has been observed.
 - No menu action, promotion, or retry has been observed.
+- The check-in page has not been opened on a real deployment.
 
 `docs/verification.md` is the runbook that checks these.

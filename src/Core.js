@@ -115,7 +115,9 @@ var SeatCore = (function () {
     SEND_HARD_STOP_MS: 240000,
     SLACK_DEFAULT_RETRY_AFTER_SEC: 60,
     NAME_MAX_LEN: 200,
-    ERROR_MAX_LEN: 500
+    ERROR_MAX_LEN: 500,
+    SEARCH_MIN_LEN: 2,
+    SEARCH_LIMIT: 20
   });
 
   var SLACK_FATAL_ERRORS = Object.freeze([
@@ -665,6 +667,34 @@ var SeatCore = (function () {
     };
   }
 
+  // What the staff check-in page may see: no Slack member IDs.
+  function toStaffView(r) {
+    return {
+      reservationId: r.reservationId,
+      name: r.name,
+      status: r.status,
+      registeredAt: isBlank(r.submittedMs) ? null : new Date(r.submittedMs).toISOString(),
+      checkedInAt: isBlank(r.checkedInMs) ? null : new Date(r.checkedInMs).toISOString(),
+      checkedInBy: r.checkedInBy
+    };
+  }
+
+  // Reservations whose name contains `query`, sorted by name, then registration time.
+  function searchRoster(reservations, query) {
+    var q = String(query === null || query === undefined ? '' : query).trim().toLowerCase();
+    if (q.length < LIMITS.SEARCH_MIN_LEN) return [];
+    var matches = reservations.filter(function (r) {
+      return String(r.name || '').toLowerCase().indexOf(q) !== -1;
+    });
+    matches.sort(function (a, b) {
+      var x = String(a.name).toLowerCase();
+      var y = String(b.name).toLowerCase();
+      if (x !== y) return x < y ? -1 : 1;
+      return a.submittedMs - b.submittedMs;
+    });
+    return matches.slice(0, LIMITS.SEARCH_LIMIT).map(toStaffView);
+  }
+
   function checkIn(reservations, reservationId, staffEmail, nowMs) {
     var idx = findIndexById(reservations, reservationId);
     var unchanged = function (result) {
@@ -928,6 +958,8 @@ var SeatCore = (function () {
     cancelReservation: cancelReservation,
     checkIn: checkIn,
     toAttendeeView: toAttendeeView,
+    toStaffView: toStaffView,
+    searchRoster: searchRoster,
     claimNotifications: claimNotifications,
     recordNotificationResults: recordNotificationResults,
     failPendingNotifications: failPendingNotifications,

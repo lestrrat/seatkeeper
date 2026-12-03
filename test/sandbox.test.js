@@ -30,7 +30,7 @@ test('src/*.js load without error and SeatCore is defined in the context', () =>
     'Utilities', 'ScriptApp', 'Logger', 'console']) {
     assert.equal(typeof ctx[name], 'object', name + ' is an object global');
   }
-  for (const name of ['MailApp', 'FormApp', 'HtmlService']) assert.equal(typeof ctx[name], 'undefined', name);
+  for (const name of ['MailApp', 'FormApp']) assert.equal(typeof ctx[name], 'undefined', name);
 });
 
 test('a value write without the script lock throws', () => {

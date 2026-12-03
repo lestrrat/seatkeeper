@@ -13,8 +13,8 @@ test('manifest uses the V8 runtime', () => {
   assert.equal(manifest.runtimeVersion, 'V8');
 });
 
-test('no web app is deployed', () => {
-  assert.equal(manifest.webapp, undefined);
+test('the web app runs as the owner and admits visitors without a Google sign-in', () => {
+  assert.deepEqual(manifest.webapp, { executeAs: 'USER_DEPLOYING', access: 'ANYONE_ANONYMOUS' });
 });
 
 test('manifest declares exactly the expected OAuth scopes', () => {

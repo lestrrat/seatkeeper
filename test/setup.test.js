@@ -123,7 +123,7 @@ test('a non-owner setup() throws and changes nothing', () => {
   const triggers = env.state.triggers.length;
   env.state.activeEmail = 'other@example.com';
   env.state.effectiveEmail = 'other@example.com';
-  assert.throws(() => env.ctx.setup(), { message: 'NOT_AUTHORIZED: setup must be run by owner@example.com' });
+  assert.throws(() => env.ctx.setup(), { message: 'NOT_AUTHORIZED: setup must be run by the owner' });
   assert.deepEqual(env.state.properties, props);
   assert.equal(env.state.triggers.length, triggers);
 });

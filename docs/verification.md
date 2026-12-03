@@ -55,6 +55,13 @@ row to be `CANCELLED` with the tester's member ID in `cancelled_by`, and a cance
 3. Restore the property and run Seatkeeper → Retry failed Slack messages. Wait. Expect `SENT` and the DM.
 4. Confirm that testers cannot open the Sheet.
 
+## Check-in page check
+
+1. Add a check-in link, and open it on a phone that is not signed in as the owner. Expect the event name.
+2. Search a confirmed tester and tap **Check in**. Expect "Checked in: <name>", and `staff:<name>` in `checked_in_by`.
+3. Remove the link and search again. Expect "This check-in link is no longer valid."
+4. Wait for a timer run. Expect no `ERROR` row, which confirms the timer still passes the trigger check.
+
 ## Sheet grid growth check
 
 1. Delete every empty row below the last `Log` entry.

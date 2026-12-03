@@ -12,7 +12,7 @@ const RES_HEADERS = SeatCore.COLUMNS.Reservations.map((c) => c.header);
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 const PUBLIC_FUNCTIONS = ['onOpen', 'onTimerTrigger', 'menuCheckInSelected', 'menuCancelSelected', 'menuRetryFailed',
-  'menuCheckSlack', 'setup'];
+  'menuCheckSlack', 'setup', 'doGet', 'staffSearch', 'staffCheckIn', 'menuAddStaffLink', 'menuRemoveStaffLink'];
 
 function setup(opts) {
   const { ctx, state } = loadSandbox();
@@ -64,6 +64,9 @@ test('onOpen builds the Seatkeeper menu', () => {
     'Cancel selected reservation → menuCancelSelected',
     'Retry failed Slack messages → menuRetryFailed',
     '---',
+    'Add check-in link → menuAddStaffLink',
+    'Remove check-in link → menuRemoveStaffLink',
+    '---',
     'Check Slack connection → menuCheckSlack',
     'Run setup → setup',
   ]);
@@ -81,6 +84,8 @@ test('trusted timer calls pass the clock to runScheduled_ and sleep nothing them
   env.ctx.onTimerTrigger({ triggerUid: trig.uid });
   env.as('');
   env.ctx.onTimerTrigger({});
+  env.as('owner@example.com');
+  env.ctx.onTimerTrigger({});
   assert.deepEqual(calls, [T, T]);
   assert.deepEqual(env.state.sleeps, []);
 });
@@ -96,7 +101,7 @@ test('AT6 entry: token_missing failure, then retry after the token is restored, 
   env.ctx.menuCancelSelected();
   assert.match(lastAlert(env.state), /^Cancelled Name a\. No one was promoted/);
 
-  env.as('');
+  env.as('owner@example.com');
   env.ctx.onTimerTrigger({});
   const failed = env.byId().a;
   assert.equal(failed.notifyStatus, 'FAILED');
@@ -110,7 +115,6 @@ test('AT6 entry: token_missing failure, then retry after the token is restored, 
   env.ctx.menuRetryFailed();
   assert.equal(lastAlert(env.state), '1 Slack message(s) queued; they usually go out within 5 minutes.');
   env.clock += 300_000;
-  env.as('');
   env.ctx.onTimerTrigger({});
   const sent = env.byId().a;
   assert.equal(sent.notifyStatus, 'SENT');
@@ -128,7 +132,8 @@ test('AT6 entry: anyone but the owner is denied everywhere, including an unknown
     env.state.active = { sheetName: 'Reservations', rowStart: 2, numRows: 1 };
     env.state.ui.responses = ['YES'];
     env.as(who);
-    for (const fn of ['menuCheckInSelected', 'menuCancelSelected', 'menuRetryFailed', 'menuCheckSlack']) {
+    for (const fn of ['menuCheckInSelected', 'menuCancelSelected', 'menuRetryFailed', 'menuCheckSlack',
+      'menuAddStaffLink', 'menuRemoveStaffLink']) {
       assert.throws(() => env.ctx[fn](), { message: 'NOT_AUTHORIZED' }, fn);
     }
     env.ctx.setupImpl_ = () => { throw new Error('must not run'); };
@@ -137,10 +142,8 @@ test('AT6 entry: anyone but the owner is denied everywhere, including an unknown
     assert.equal(env.state.ui.alerts.length, 0);
     assert.equal(env.state.slack.calls.length, 0);
     assert.equal(env.state.properties.OWNER_EMAIL, 'owner@example.com');
-    if (who !== '') {
-      env.ctx.onTimerTrigger({ triggerUid: 'guessed' });
-      assert.deepEqual(env.state.lock.attempts, [], 'the timer handler ignores an untrusted caller');
-    }
+    env.ctx.onTimerTrigger({ triggerUid: 'guessed' });
+    assert.deepEqual(env.state.lock.attempts, [], 'the timer handler ignores an untrusted caller');
   }
 });
 
@@ -268,7 +271,7 @@ test('setup(): owner guard, URL logging, and the token-missing hint', () => {
   assert.ok(env.state.consoleLines.some((l) => l === 'SLACK_BOT_TOKEN is not set; see README, Slack app.'));
 
   env.as('other@example.com');
-  assert.throws(() => env.ctx.setup(), { message: 'NOT_AUTHORIZED: setup must be run by owner@example.com' });
+  assert.throws(() => env.ctx.setup(), { message: 'NOT_AUTHORIZED: setup must be run by the owner' });
   assert.equal(runs, 2);
 });
 

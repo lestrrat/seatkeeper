@@ -17,8 +17,8 @@ function requireOwner_() {
   return email;
 }
 
-// Trigger handlers are public names. A call is trusted when it carries an installed trigger's ID, or when the active
-// user is the owner or unknown.
+// Trigger handlers are public names, and the check-in web app lets anonymous visitors call them. A call is trusted
+// when it carries an installed trigger's ID or when the active user is the owner. An unknown user is not trusted.
 function isTrustedTriggerCall_(e) {
   if (e && typeof e.triggerUid === 'string') {
     var triggers = ScriptApp.getProjectTriggers();
@@ -26,8 +26,6 @@ function isTrustedTriggerCall_(e) {
       if (triggers[i].getUniqueId() === e.triggerUid) return true;
     }
   }
-  var email = activeEmail_();
-  if (email === '') return true;
   var owner = ownerEmail_();
-  return owner !== '' && email === owner;
+  return owner !== '' && activeEmail_() === owner;
 }

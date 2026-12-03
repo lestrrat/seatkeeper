@@ -3,7 +3,8 @@
 Seatkeeper runs registration for one event with a hard seat limit. Attendees register with a Slack workflow that
 appends a row to a Google Sheet. A five-minute Apps Script timer gives each registration a seat (`CONFIRMED`) or a
 waitlist place (`WAITLISTED`), and a Slack app bot sends the outcome as a direct message. Two more workflows let
-attendees cancel and ask for their status. The Sheet owner checks attendees in and cancels from a Sheet menu.
+attendees cancel and ask for their status. Staff check attendees in on a phone web page with
+personal links, and the Sheet owner cancels from a Sheet menu.
 
 One deployment serves one event. For the next event, create a new Sheet and script project.
 
@@ -47,7 +48,8 @@ See [`docs/HOWTO.md`](docs/HOWTO.md#5-create-the-slack-app).
 - Do not give attendees access to the Sheet.
 - Anyone who can edit the Sheet can open the script project and read `SLACK_BOT_TOKEN`.
 - Every menu action works only for the owner.
-- The project has no web app.
+- The check-in web page admits anyone who holds a staff link, without a Google sign-in. A link can search attendee
+  names and check people in, nothing else. The owner creates and removes links from the menu.
 
 ## Event configuration
 
@@ -73,8 +75,12 @@ registrations wait unprocessed until you fix the value. Nothing is lost.
 
 - **Self-service cancellation:** the cancellation workflow cancels the runner's confirmed or waitlisted reservation.
   A checked-in attendee gets a refusal message.
-- **Check-in and cancellation:** select one row in `Reservations` and run Seatkeeper → Check in selected reservation
-  or Cancel selected reservation. Cancelling a confirmed attendee promotes the oldest waitlisted one. Checked-in
+- **Check-in at the door:** staff open their personal link, search a name, and tap **Check in**. See
+  [`docs/HOWTO.md`](docs/HOWTO.md#8-set-up-the-check-in-page).
+- **After the event:** remove the staff links and
+  [close the check-in page](docs/HOWTO.md#close-the-check-in-page).
+- **Check-in and cancellation from the Sheet:** select one row in `Reservations` and run Seatkeeper → Check in
+  selected reservation or Cancel selected reservation. Cancelling a confirmed attendee promotes the oldest waitlisted one. Checked-in
   attendees cannot be cancelled.
 - **Message timing:** the timer runs every 5 minutes. A large burst takes longer, at about one message every 2 seconds.
 - **Rejected requests:** a request row that cannot be read gets a `REJECTED` row in `Requests` and `Log`, and no
