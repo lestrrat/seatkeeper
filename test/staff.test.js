@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
+const crypto = require('node:crypto');
 const { loadSandbox, seedDeployment, SRC_DIR } = require('./helpers/sandbox.js');
 const SeatCore = require('../src/Core.js');
 
@@ -32,14 +34,15 @@ function setup() {
   return { ctx, state };
 }
 
-// Creates a link through the menu and returns its key, leaving the caller anonymous as a page visitor is.
-function addLink(env, name, prompts) {
+// Creates a link as the owner's dialog does and returns its key, leaving the caller anonymous as a page visitor is.
+function addLink(env, name, url) {
   env.state.activeEmail = 'owner@example.com';
-  env.state.ui.prompts = prompts || [URL, name];
-  env.ctx.menuAddStaffLink();
-  const match = env.state.ui.alerts.at(-1).text.match(/\?k=([0-9a-f]{64})/);
+  const key = crypto.randomBytes(32).toString('hex');
+  const out = plain(env.ctx.addStaffLink(name, url || URL, key));
   env.state.activeEmail = '';
-  return match && match[1];
+  if (!out.ok) return null;
+  assert.equal(out.link, URL + '?k=' + key);
+  return key;
 }
 
 test('a link admits its holder, and only the hash of its key is stored', () => {
@@ -90,13 +93,55 @@ test('no key, a wrong key, or a removed key gets nothing', () => {
   assert.equal(env.state.sheetData('Reservations')[1][HEADERS.indexOf('status')], 'CONFIRMED');
 });
 
-test('the menu rejects a wrong page address and a second link for the same name', () => {
+test('a wrong page address, a second link for a name, and a weak key shape are rejected', () => {
   const env = setup();
-  assert.equal(addLink(env, 'Kim', ['https://example.com/exec']), null);
+  assert.equal(addLink(env, 'Kim', 'https://example.com/exec'), null);
   assert.equal(env.state.properties.CHECKIN_URL, undefined);
   assert.ok(addLink(env, 'Kim'));
-  assert.equal(addLink(env, 'KIM', ['KIM']), null);
-  assert.match(env.state.ui.alerts.at(-1).text, /already has a link/);
+  assert.equal(addLink(env, 'KIM'), null);
+  env.state.activeEmail = 'owner@example.com';
+  for (const bad of [undefined, '', 'abc', 'g'.repeat(64)]) {
+    assert.equal(env.ctx.addStaffLink('Lee', URL, bad).ok, false);
+  }
+  assert.deepEqual(Object.keys(JSON.parse(env.state.properties.STAFF_KEYS)), ['kim']);
+});
+
+test('only the owner can open the dialog or add a link', () => {
+  const env = setup();
+  for (const who of ['visitor@example.com', '']) {
+    env.state.activeEmail = who;
+    assert.throws(() => env.ctx.menuAddStaffLink(), { message: 'NOT_AUTHORIZED' });
+    assert.throws(() => env.ctx.addStaffLink('Eve', URL, 'a'.repeat(64)), { message: 'NOT_AUTHORIZED' });
+  }
+  assert.equal(env.state.properties.STAFF_KEYS, undefined);
+  env.state.activeEmail = 'owner@example.com';
+  env.ctx.menuAddStaffLink();
+  assert.deepEqual(env.state.ui.dialogs, ['Add check-in link']);
+});
+
+test('the dialog sends a key made from 32 bytes of the browser random generator', () => {
+  const html = fs.readFileSync(path.join(SRC_DIR, 'AddLink.html'), 'utf8');
+  const script = html.slice(html.indexOf('<script>') + 8, html.indexOf('</script>'));
+  const listeners = {};
+  const element = (id) => ({ value: id, style: {}, addEventListener: (type, fn) => { listeners[id] = fn; } });
+  const elements = {};
+  const calls = [];
+  const run = {
+    withSuccessHandler: () => run,
+    withFailureHandler: () => run,
+    addStaffLink: (...args) => calls.push(args),
+  };
+  let asked = 0;
+  vm.runInNewContext(script, {
+    Uint8Array,
+    document: { getElementById: (id) => (elements[id] = elements[id] || element(id)) },
+    window: { crypto: { getRandomValues: (b) => { asked = b.length; b.forEach((_, i) => { b[i] = i; }); } } },
+    google: { script: { run } },
+  });
+  listeners.form({ preventDefault() {} });
+  assert.equal(asked, 32);
+  assert.deepEqual(calls, [['name', 'url', Buffer.from(Array.from({ length: 32 }, (_, i) => i)).toString('hex')]]);
+  assert.ok(!script.includes('Math.random'));
 });
 
 test('the page calls only the staff functions', () => {

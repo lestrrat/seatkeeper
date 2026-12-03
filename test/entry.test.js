@@ -12,7 +12,7 @@ const RES_HEADERS = SeatCore.COLUMNS.Reservations.map((c) => c.header);
 const plain = (x) => JSON.parse(JSON.stringify(x));
 
 const PUBLIC_FUNCTIONS = ['onOpen', 'onTimerTrigger', 'menuCheckInSelected', 'menuCancelSelected', 'menuRetryFailed',
-  'menuCheckSlack', 'setup', 'doGet', 'staffSearch', 'staffCheckIn', 'menuAddStaffLink', 'menuRemoveStaffLink'];
+  'menuCheckSlack', 'setup', 'doGet', 'staffSearch', 'staffCheckIn', 'menuAddStaffLink', 'menuRemoveStaffLink', 'addStaffLink'];
 
 function setup(opts) {
   const { ctx, state } = loadSandbox();

@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <base target="_top">
+    <meta charset="utf-8">
+    <style>
+      body { font-family: system-ui, sans-serif; font-size: 14px; margin: 0; padding: 4px; }
+      label { display: block; margin-top: 10px; }
+      input, textarea { width: 100%; box-sizing: border-box; padding: 6px; font-size: 14px; }
+      button { margin-top: 12px; padding: 6px 14px; }
+      #error { color: #a61c00; margin-top: 8px; }
+      #result { display: none; }
+    </style>
+  </head>
+  <body>
+    <form id="form">
+      <label>Check-in page address, ending in /exec
+        <input id="url" type="url" value="<?= savedUrl ?>" required>
+      </label>
+      <label>Name of the staff member
+        <input id="name" type="text" maxlength="40" required>
+      </label>
+      <button id="create" type="submit">Create link</button>
+    </form>
+    <div id="error" role="alert"></div>
+    <div id="result">
+      <p>Copy this link now. It is not shown again. Send it to that person only.</p>
+      <textarea id="link" rows="5" readonly></textarea>
+      <button id="copy" type="button">Copy</button>
+    </div>
+
+    <script>
+      (function () {
+        var form = document.getElementById('form');
+        var create = document.getElementById('create');
+        var error = document.getElementById('error');
+        var link = document.getElementById('link');
+
+        // 32 bytes from the browser's cryptographically secure generator, as 64 hex digits.
+        function newKey() {
+          var bytes = new Uint8Array(32);
+          window.crypto.getRandomValues(bytes);
+          return Array.prototype.map.call(bytes, function (b) {
+            return (b < 16 ? '0' : '') + b.toString(16);
+          }).join('');
+        }
+
+        function fail(message) {
+          create.disabled = false;
+          error.textContent = message;
+        }
+
+        form.addEventListener('submit', function (ev) {
+          ev.preventDefault();
+          error.textContent = '';
+          create.disabled = true;
+          google.script.run
+            .withSuccessHandler(function (res) {
+              if (!res.ok) return fail(res.message);
+              form.style.display = 'none';
+              link.value = res.link;
+              document.getElementById('result').style.display = 'block';
+              link.select();
+            })
+            .withFailureHandler(function (e) {
+              fail('Not created. ' + (e && e.message || ''));
+            })
+            .addStaffLink(document.getElementById('name').value, document.getElementById('url').value, newKey());
+        });
+
+        document.getElementById('copy').addEventListener('click', function () {
+          link.select();
+          document.execCommand('copy');
+        });
+      })();
+    </script>
+  </body>
+</html>
