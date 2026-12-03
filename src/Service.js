@@ -1,9 +1,9 @@
 /**
- * Service: locked operations. All functions are private. Actor strings are 'system' for triggers, else the user's
- * email. Sheet writes happen only inside withScriptLock_; Slack calls happen only outside it.
+ * Service: locked operations. All functions are private. Actor strings are 'system' for the timer, else the
+ * owner's email. Sheet writes happen only inside withScriptLock_; Slack calls happen only outside it.
  */
 
-var LOCK_MS_ = { TRIGGER: 30000, FORM_TRIGGER: 2000, INTERACTIVE: 15000 };
+var LOCK_MS_ = { TRIGGER: 30000, INTERACTIVE: 15000 };
 
 function withScriptLock_(timeoutMs, fn) {
   var lock = LockService.getScriptLock();
@@ -35,46 +35,58 @@ function withScriptLockTries_(timeoutMs, tries, fn) {
   }
 }
 
-function processPending_(actor, lockMs, isFormRun) {
-  var L = SeatCore.LIMITS;
-  var timeout = lockMs || LOCK_MS_.TRIGGER;
-  var formRun = isFormRun === true;
-  return withScriptLock_(timeout, function () {
-    if (formRun) {
-      if (clockMs_() - Number(getProp_('LAST_INGEST_MS') || 0) < L.INGEST_THROTTLE_MS) return { skipped: true };
-      setProp_('LAST_INGEST_MS', String(clockMs_()));
-    }
+function processPending_(actor) {
+  return withScriptLock_(LOCK_MS_.TRIGGER, function () {
     var ss = openSpreadsheet_();
     var config = readConfig_(ss);
     var reservations = readTable_(ss, SeatCore.TABS.RESERVATIONS);
-    var ledger = readTable_(ss, SeatCore.TABS.RESPONSES).records;
+    var replies = readTable_(ss, SeatCore.TABS.REPLIES);
+    var ledger = readTable_(ss, SeatCore.TABS.REQUESTS).records;
     var nowMs = nowMs_();
-    // Read immediately before the snapshot: every response with submittedMs <= cutoffMs is visible in it.
-    var cutoffMs = clockMs_() - L.SETTLE_MS;
-    var responses = readFormResponses_();
-    var ready = SeatCore.selectReadyResponses(responses, ledger, cutoffMs);
-    var out = SeatCore.ingestResponses(
-      { reservations: reservations.records, ledger: ledger, capacity: config.capacity }, ready, nowMs);
+    // Read status, then cancellation, then registration rows: a registration appended before a later request is then
+    // always in this snapshot.
+    var statusRequests = readRequests_(ss, SeatCore.KIND.STATUS);
+    var cancelRequests = readRequests_(ss, SeatCore.KIND.CANCEL);
+    var requests = readRequests_(ss, SeatCore.KIND.REGISTRATION).concat(cancelRequests, statusRequests);
+    var out = SeatCore.processRequests(
+      { reservations: reservations.records, replies: replies.records, ledger: ledger, capacity: config.capacity },
+      requests, nowMs);
+    // Reservations, then replies, become durable before ledger rows (see RECOVERED in processRequests).
     writeDirty_(reservations, out.reservations, out.dirtyIds);
-    // Reservation rows become durable before ledger rows (see RECOVERED in ingestResponses).
     SpreadsheetApp.flush();
-    appendRecords_(ss, SeatCore.TABS.RESPONSES, out.ledgerEntries);
+    writeDirty_(replies, out.replies, out.replyDirtyIds);
+    SpreadsheetApp.flush();
+    appendRecords_(ss, SeatCore.TABS.REQUESTS, out.ledgerEntries);
     appendLog_(ss, actor, out.events, nowMs);
-    var counts = { created: 0, duplicates: 0, rejected: 0 };
-    for (var i = 0; i < out.ledgerEntries.length; i++) {
-      var o = out.ledgerEntries[i].outcome;
-      if (o === SeatCore.OUTCOME.CREATED) counts.created++;
-      else if (o === SeatCore.OUTCOME.DUPLICATE) counts.duplicates++;
-      else if (o === SeatCore.OUTCOME.REJECTED) counts.rejected++;
-    }
+    var counts = { created: 0, duplicates: 0, cancelled: 0, answered: 0, rejected: 0 };
+    var keys = {
+      CREATED: 'created', DUPLICATE: 'duplicates', CANCELLED: 'cancelled', ANSWERED: 'answered', REJECTED: 'rejected'
+    };
+    out.ledgerEntries.forEach(function (e) { counts[keys[e.outcome]]++; });
     return counts;
   });
 }
 
-function sendPendingNotifications_(execStartMs, firstLockMs) {
+// Reservation notices and status replies, read together so one sender serves both.
+function readOutbox_(ss) {
+  var reservations = readTable_(ss, SeatCore.TABS.RESERVATIONS);
+  var replies = readTable_(ss, SeatCore.TABS.REPLIES);
+  return { tables: [reservations, replies], records: reservations.records.concat(replies.records) };
+}
+
+// `records` is the outbox list with the same order and length as outbox.records.
+function writeOutbox_(outbox, records, dirtyIds) {
+  var offset = 0;
+  outbox.tables.forEach(function (table) {
+    var part = records.slice(offset, offset + table.records.length);
+    offset += table.records.length;
+    writeDirty_(table, part, dirtyIds);
+  });
+}
+
+function sendPendingNotifications_(execStartMs) {
   var L = SeatCore.LIMITS;
   var startMs = execStartMs === undefined || execStartMs === null ? clockMs_() : execStartMs;
-  var firstTimeout = firstLockMs || LOCK_MS_.TRIGGER;
   var totals = { sent: 0, failed: 0 };
 
   // Lock-free pre-check. Step A.3 below stays the authoritative check.
@@ -85,31 +97,30 @@ function sendPendingNotifications_(execStartMs, firstLockMs) {
   var lastLookupStartMs = null;
   var pending = null;
   var fatalError = null;
-  var firstStepA = true;
 
   // Step A: one lock hold. Records `pending`, then claims the next row. Returns {claim, config} or null for END.
   function stepA() {
     var ss = openSpreadsheet_();
     var nowMs = nowMs_();
-    var table = readTable_(ss, SeatCore.TABS.RESERVATIONS);
-    var reservations = table.records;
+    var outbox = readOutbox_(ss);
+    var records = outbox.records;
 
     // 1. Record the previous notice's result.
     if (pending !== null) {
-      var rec = SeatCore.recordNotificationResults(reservations, [pending], nowMs);
-      writeDirty_(table, rec.reservations, rec.dirtyIds);
+      var rec = SeatCore.recordNotificationResults(records, [pending], nowMs);
+      writeOutbox_(outbox, rec.reservations, rec.dirtyIds);
       appendLog_(ss, 'system', rec.events, nowMs);
       if (rec.dirtyIds.length) {
         if (pending.ok) totals.sent++;
         else totals.failed++;
       }
-      reservations = rec.reservations;
+      records = rec.reservations;
       pending = null;
     }
 
     // 2. A token-level Slack error fails the rest without further calls.
     if (fatalError !== null) {
-      failAll(ss, table, reservations, fatalError, nowMs);
+      failAll(ss, outbox, records, fatalError, nowMs);
       return null;
     }
 
@@ -119,7 +130,7 @@ function sendPendingNotifications_(execStartMs, firstLockMs) {
 
     // 4. No token: fail every pending notice before any claim.
     if (token === null) {
-      failAll(ss, table, reservations, 'token_missing', nowMs);
+      failAll(ss, outbox, records, 'token_missing', nowMs);
       return null;
     }
 
@@ -136,17 +147,17 @@ function sendPendingNotifications_(execStartMs, firstLockMs) {
     var config = readConfig_(ss);
 
     // 8. Claim exactly one row and take or renew the lease.
-    var c = SeatCore.claimNotifications(reservations, nowMs, { staleMs: L.SENDING_STALE_MS, limit: 1 });
+    var c = SeatCore.claimNotifications(records, nowMs, { staleMs: L.SENDING_STALE_MS, limit: 1 });
     if (c.claims.length === 0) return null;
-    writeDirty_(table, c.reservations, c.dirtyIds);
+    writeOutbox_(outbox, c.reservations, c.dirtyIds);
     setProp_('SLACK_SENDER_UNTIL_MS', String(clockMs_() + L.SENDING_STALE_MS));
     holdsLease = true;
     return { claim: c.claims[0], config: config };
   }
 
-  function failAll(ss, table, reservations, error, nowMs) {
-    var f = SeatCore.failPendingNotifications(reservations, error, nowMs, L.SENDING_STALE_MS);
-    writeDirty_(table, f.reservations, f.dirtyIds);
+  function failAll(ss, outbox, records, error, nowMs) {
+    var f = SeatCore.failPendingNotifications(records, error, nowMs, L.SENDING_STALE_MS);
+    writeOutbox_(outbox, f.reservations, f.dirtyIds);
     appendLog_(ss, 'system', f.events, nowMs);
     totals.failed += f.count;
   }
@@ -155,12 +166,11 @@ function sendPendingNotifications_(execStartMs, firstLockMs) {
     for (;;) {
       var step;
       if (pending === null) {
-        step = withScriptLock_(firstStepA ? firstTimeout : LOCK_MS_.TRIGGER, stepA);
+        step = withScriptLock_(LOCK_MS_.TRIGGER, stepA);
       } else {
         // Giving up here would cost a duplicate DM, so the record step waits longer and retries once.
         step = withScriptLockTries_(LOCK_MS_.TRIGGER, 2, stepA);
       }
-      firstStepA = false;
       if (step === null) break;
 
       // Step B: no lock held.
@@ -170,7 +180,7 @@ function sendPendingNotifications_(execStartMs, firstLockMs) {
       }
       lastLookupStartMs = clockMs_();
       var claim = step.claim;
-      var r = sendSlackDm_(token, claim.email, SeatCore.buildSlackMessage(claim, step.config).text);
+      var r = sendSlackDm_(token, claim.slackUser, SeatCore.buildSlackMessage(claim, step.config).text);
       pending = { reservationId: claim.reservationId, kind: claim.kind, ok: r.ok, error: r.error };
       if (r.rateLimited) {
         var until = Math.max(Number(getProp_('SLACK_RETRY_AFTER_MS') || 0), clockMs_() + r.retryAfterSec * 1000);
@@ -209,10 +219,7 @@ function logScheduledError_(e) {
   }
 }
 
-function runScheduled_(execStartMs, source) {
-  var L = SeatCore.LIMITS;
-  var isForm = source === 'form';
-  var lockMs = isForm ? LOCK_MS_.FORM_TRIGGER : LOCK_MS_.TRIGGER;
+function runScheduled_(execStartMs) {
   var firstError = null;
 
   function handle(e) {
@@ -225,17 +232,13 @@ function runScheduled_(execStartMs, source) {
   }
 
   try {
-    var throttled = isForm && clockMs_() - Number(getProp_('LAST_INGEST_MS') || 0) < L.INGEST_THROTTLE_MS;
-    if (!throttled) {
-      if (isForm) Utilities.sleep(L.SETTLE_MS);
-      processPending_('system', lockMs, isForm);
-    }
+    processPending_('system');
   } catch (e) {
     handle(e);
   }
 
   try {
-    sendPendingNotifications_(execStartMs, lockMs);
+    sendPendingNotifications_(execStartMs);
   } catch (e) {
     handle(e);
   }
@@ -259,10 +262,10 @@ function cancel_(reservationId, actor) {
 function requeueFailed_(actor) {
   return withScriptLock_(LOCK_MS_.INTERACTIVE, function () {
     var ss = openSpreadsheet_();
-    var table = readTable_(ss, SeatCore.TABS.RESERVATIONS);
+    var outbox = readOutbox_(ss);
     var nowMs = nowMs_();
-    var out = SeatCore.requeueFailedNotifications(table.records);
-    writeDirty_(table, out.reservations, out.dirtyIds);
+    var out = SeatCore.requeueFailedNotifications(outbox.records);
+    writeOutbox_(outbox, out.reservations, out.dirtyIds);
     appendLog_(ss, actor, out.events, nowMs);
     return out.count;
   });
@@ -278,10 +281,4 @@ function checkIn_(reservationId, staffEmail) {
     appendLog_(ss, SeatCore.normalizeEmail(staffEmail), out.events, nowMs);
     return out.result;
   });
-}
-
-function search_(query) {
-  var ss = openSpreadsheet_();
-  var records = readTable_(ss, SeatCore.TABS.RESERVATIONS).records;
-  return SeatCore.searchRoster(records, query, SeatCore.LIMITS.SEARCH_LIMIT);
 }

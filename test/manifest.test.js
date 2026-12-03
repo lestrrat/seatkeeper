@@ -13,15 +13,13 @@ test('manifest uses the V8 runtime', () => {
   assert.equal(manifest.runtimeVersion, 'V8');
 });
 
-test('web app executes as the deploying user with domain access', () => {
-  assert.equal(manifest.webapp.executeAs, 'USER_DEPLOYING');
-  assert.equal(manifest.webapp.access, 'DOMAIN');
+test('no web app is deployed', () => {
+  assert.equal(manifest.webapp, undefined);
 });
 
 test('manifest declares exactly the expected OAuth scopes', () => {
   const expected = [
     'spreadsheets',
-    'forms',
     'script.external_request',
     'script.scriptapp',
     'script.container.ui',

@@ -16,16 +16,17 @@ var SeatCore = (function () {
   }
 
   var STATUS = keyMirror(['CONFIRMED', 'WAITLISTED', 'CANCELLED', 'CHECKED_IN']);
-  var NOTIFY_KIND = keyMirror(['CONFIRMED', 'WAITLISTED', 'PROMOTED', 'CANCELLED']);
+  var NOTIFY_KIND = keyMirror(['CONFIRMED', 'WAITLISTED', 'PROMOTED', 'CANCELLED', 'STATUS_CONFIRMED',
+    'STATUS_WAITLISTED', 'STATUS_CHECKED_IN', 'STATUS_CANCELLED', 'STATUS_NO_REGISTRATION', 'CANCEL_REFUSED']);
   var NOTIFY_STATUS = keyMirror(['PENDING', 'SENDING', 'SENT', 'FAILED']);
-  var OUTCOME = keyMirror(['CREATED', 'DUPLICATE', 'REJECTED']);
-  var ROLE = keyMirror(['STAFF', 'ORGANIZER']);
+  var OUTCOME = keyMirror(['CREATED', 'DUPLICATE', 'CANCELLED', 'ANSWERED', 'REJECTED']);
+  var KIND = Object.freeze({ REGISTRATION: 'registration', CANCEL: 'cancel', STATUS: 'status' });
 
   var TABS = Object.freeze({
     CONFIG: 'Config',
     RESERVATIONS: 'Reservations',
-    RESPONSES: 'Responses',
-    STAFF: 'Staff',
+    REQUESTS: 'Requests',
+    REPLIES: 'Replies',
     LOG: 'Log'
   });
 
@@ -39,6 +40,23 @@ var SeatCore = (function () {
     return Object.freeze(spec);
   }
 
+  // Tabs that only the Slack connector appends to. Their columns are read by position.
+  var INTAKE = Object.freeze({
+    registration: Object.freeze({ tab: 'Registration requests', headers: Object.freeze(['slack_user', 'started_at',
+      'name']) }),
+    cancel: Object.freeze({ tab: 'Cancellation requests', headers: Object.freeze(['slack_user', 'started_at']) }),
+    status: Object.freeze({ tab: 'Status requests', headers: Object.freeze(['slack_user', 'started_at']) })
+  });
+
+  var NOTIFY_COLUMNS = [
+    col('notify_kind', 'notifyKind', 'string'),
+    col('notify_status', 'notifyStatus', 'string'),
+    col('notify_attempts', 'notifyAttempts', 'number', { default: 0 }),
+    col('notify_claimed_at', 'notifyClaimedMs', 'date'),
+    col('notify_last_attempt_at', 'notifyLastAttemptMs', 'date'),
+    col('notify_error', 'notifyError', 'string')
+  ];
+
   var COLUMNS = Object.freeze({
     Config: Object.freeze([
       col('key', 'key', 'string'),
@@ -46,7 +64,7 @@ var SeatCore = (function () {
     ]),
     Reservations: Object.freeze([
       col('reservation_id', 'reservationId', 'string'),
-      col('email', 'email', 'string'),
+      col('slack_user', 'slackUser', 'string'),
       col('name', 'name', 'string'),
       col('status', 'status', 'string'),
       col('submitted_ms', 'submittedMs', 'number'),
@@ -55,31 +73,32 @@ var SeatCore = (function () {
       col('confirmed_at', 'confirmedMs', 'date'),
       col('cancelled_at', 'cancelledMs', 'date'),
       col('cancelled_by', 'cancelledBy', 'string'),
+      col('cancel_request_id', 'cancelRequestId', 'string'),
       col('checked_in_at', 'checkedInMs', 'date'),
-      col('checked_in_by', 'checkedInBy', 'string'),
-      col('notify_kind', 'notifyKind', 'string'),
-      col('notify_status', 'notifyStatus', 'string'),
-      col('notify_attempts', 'notifyAttempts', 'number', { default: 0 }),
-      col('notify_claimed_at', 'notifyClaimedMs', 'date'),
-      col('notify_last_attempt_at', 'notifyLastAttemptMs', 'date'),
-      col('notify_error', 'notifyError', 'string')
-    ]),
-    Responses: Object.freeze([
-      col('response_id', 'responseId', 'string'),
+      col('checked_in_by', 'checkedInBy', 'string')
+    ].concat(NOTIFY_COLUMNS)),
+    Requests: Object.freeze([
+      col('request_id', 'requestId', 'string'),
+      col('kind', 'kind', 'string'),
       col('submitted_ms', 'submittedMs', 'number'),
       col('submitted_at', 'submittedMs', 'date', { readOnly: true }),
-      col('email', 'email', 'string'),
+      col('slack_user', 'slackUser', 'string'),
       col('name', 'name', 'string'),
       col('processed_at', 'processedMs', 'date'),
       col('outcome', 'outcome', 'string'),
       col('reservation_id', 'reservationId', 'string'),
-      col('note', 'note', 'string')
+      col('note', 'note', 'string'),
+      col('source', 'source', 'string')
     ]),
-    Staff: Object.freeze([
-      col('email', 'email', 'string'),
-      col('role', 'role', 'string'),
-      col('note', 'note', 'string')
-    ]),
+    // Status replies share the notification fields with reservations, so one sender serves both. Their key field is
+    // reservationId and holds the request ID.
+    Replies: Object.freeze([
+      col('request_id', 'reservationId', 'string'),
+      col('slack_user', 'slackUser', 'string'),
+      col('name', 'name', 'string'),
+      col('submitted_ms', 'submittedMs', 'number'),
+      col('created_at', 'createdMs', 'date')
+    ].concat(NOTIFY_COLUMNS)),
     Log: Object.freeze([
       col('at', 'atMs', 'date'),
       col('actor', 'actor', 'string'),
@@ -90,15 +109,11 @@ var SeatCore = (function () {
   });
 
   var LIMITS = Object.freeze({
-    SETTLE_MS: 3000,
     SENDING_STALE_MS: 600000,
     SLACK_MIN_INTERVAL_MS: 1800,
     // No new notice is claimed after this much time since execution start.
     SEND_HARD_STOP_MS: 240000,
-    INGEST_THROTTLE_MS: 30000,
     SLACK_DEFAULT_RETRY_AFTER_SEC: 60,
-    SEARCH_MIN_LEN: 2,
-    SEARCH_LIMIT: 20,
     NAME_MAX_LEN: 200,
     ERROR_MAX_LEN: 500
   });
@@ -284,35 +299,8 @@ var SeatCore = (function () {
     };
   }
 
-  function parseStaff(records) {
-    var staff = [];
-    var organizers = [];
-    for (var i = 0; i < (records || []).length; i++) {
-      var email = normalizeEmail(records[i].email);
-      if (email === '') continue;
-      var role = cellText(records[i].role).toUpperCase();
-      if (role === ROLE.ORGANIZER) {
-        if (organizers.indexOf(email) === -1) organizers.push(email);
-      } else if (role === ROLE.STAFF) {
-        if (staff.indexOf(email) === -1) staff.push(email);
-      }
-    }
-    return { staff: staff, organizers: organizers };
-  }
-
-  function resolveRole(email, staffInfo, ownerEmail) {
-    var e = normalizeEmail(email);
-    if (e === '') return null;
-    var owner = normalizeEmail(ownerEmail);
-    var info = staffInfo || { staff: [], organizers: [] };
-    if (owner !== '' && e === owner) return ROLE.ORGANIZER;
-    if ((info.organizers || []).indexOf(e) !== -1) return ROLE.ORGANIZER;
-    if ((info.staff || []).indexOf(e) !== -1) return ROLE.STAFF;
-    return null;
-  }
-
   // ====
-  // Ordering, ingestion, promotion
+  // Ordering, request processing, promotion
   // ====
 
   function copy(obj) {
@@ -333,7 +321,7 @@ var SeatCore = (function () {
   }
 
   function submissionId(x) {
-    return x.responseId !== undefined && x.responseId !== null ? x.responseId : x.reservationId;
+    return x.requestId !== undefined && x.requestId !== null ? x.requestId : x.reservationId;
   }
 
   function compareSubmissions(a, b) {
@@ -395,124 +383,248 @@ var SeatCore = (function () {
     return { reservations: list, dirtyIds: dirtyIds, events: events };
   }
 
-  function ledgerIdSet(ledger) {
-    var ids = {};
-    for (var i = 0; i < (ledger || []).length; i++) ids[ledger[i].responseId] = true;
-    return ids;
-  }
-
-  function selectReadyResponses(responses, ledger, cutoffMs) {
-    var done = ledgerIdSet(ledger);
-    var out = [];
-    for (var i = 0; i < responses.length; i++) {
-      var r = responses[i];
-      if (done[r.responseId] === true) continue;
-      if (r.submittedMs > cutoffMs) continue;
-      out.push(r);
-    }
-    return out.sort(compareSubmissions);
-  }
-
-  function newReservation(response, email, status, nowMs) {
+  function newReservation(request, status, nowMs) {
     var r = {
-      reservationId: response.responseId,
-      email: email,
-      name: cellText(response.name).slice(0, LIMITS.NAME_MAX_LEN),
+      reservationId: request.requestId,
+      slackUser: request.slackUser,
+      name: request.name,
       status: status,
-      submittedMs: response.submittedMs,
+      submittedMs: request.submittedMs,
       createdMs: nowMs,
       confirmedMs: status === STATUS.CONFIRMED ? nowMs : null,
       cancelledMs: null,
       cancelledBy: '',
+      cancelRequestId: '',
       checkedInMs: null,
-      checkedInBy: '',
-      notifyKind: '',
-      notifyStatus: '',
-      notifyAttempts: 0,
-      notifyClaimedMs: null,
-      notifyLastAttemptMs: null,
-      notifyError: ''
+      checkedInBy: ''
     };
     resetNotify(r, status);
     return r;
   }
 
-  function ingestResponses(state, responses, nowMs) {
+  function activeReservation(reservations, slackUser) {
+    for (var i = 0; i < reservations.length; i++) {
+      if (reservations[i].slackUser === slackUser && isActive(reservations[i].status)) return reservations[i];
+    }
+    return null;
+  }
+
+  // The active reservation's status, else CANCELLED when the user ever cancelled, else NO_REGISTRATION.
+  function statusFor(reservations, slackUser) {
+    var active = activeReservation(reservations, slackUser);
+    if (active !== null) return { status: active.status, name: active.name };
+    var latest = null;
+    for (var i = 0; i < reservations.length; i++) {
+      var r = reservations[i];
+      if (r.slackUser !== slackUser) continue;
+      if (latest === null || compareSubmissions(r, latest) > 0) latest = r;
+    }
+    if (latest === null) return { status: 'NO_REGISTRATION', name: '' };
+    return { status: latest.status, name: latest.name };
+  }
+
+  function newReply(request, reservations, nowMs) {
+    var found = statusFor(reservations, request.slackUser);
+    var reply = {
+      reservationId: request.requestId,
+      slackUser: request.slackUser,
+      name: found.name,
+      submittedMs: request.submittedMs,
+      createdMs: nowMs
+    };
+    resetNotify(reply, 'STATUS_' + found.status);
+    return reply;
+  }
+
+  // A row-number ID is already taken when the ledger holds it, or when a stored record under it came from a different
+  // request (rows were deleted or moved). The new request then gets a suffixed ID.
+  function freeRequestId(request, ledgerIds, records) {
+    var id = request.id;
+    for (var n = 2; ; n++) {
+      var clash = ledgerIds[id] === true;
+      for (var i = 0; i < records.length && !clash; i++) {
+        clash = records[i].reservationId === id &&
+          (records[i].slackUser !== request.slackUser || records[i].submittedMs !== request.submittedMs);
+      }
+      if (!clash) return id;
+      id = request.id + '~' + n;
+    }
+  }
+
+  // Registrations and cancellations interleave by start time, so register-then-cancel and cancel-then-register both
+  // work within one run. Status requests come last.
+  function requestOrder(a, b) {
+    if ((a.kind === KIND.STATUS) !== (b.kind === KIND.STATUS)) return a.kind === KIND.STATUS ? 1 : -1;
+    if (!a.error !== !b.error) return a.error ? 1 : -1;
+    if (!a.error && a.submittedMs !== b.submittedMs) return a.submittedMs - b.submittedMs;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  }
+
+  // The user's CONFIRMED or WAITLISTED reservation made no later than the cancellation request, else -1.
+  function cancellableIndex(reservations, slackUser, requestedMs) {
+    for (var i = 0; i < reservations.length; i++) {
+      var r = reservations[i];
+      if (r.slackUser === slackUser && r.submittedMs <= requestedMs &&
+          (r.status === STATUS.CONFIRMED || r.status === STATUS.WAITLISTED)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function cancelledByRequest(reservations, request) {
+    for (var i = 0; i < reservations.length; i++) {
+      if (reservations[i].cancelRequestId === request.requestId && reservations[i].slackUser === request.slackUser) {
+        return reservations[i];
+      }
+    }
+    return null;
+  }
+
+  // Cancels list[idx] and promotes from the waitlist, in place on a working copy.
+  function cancelInPlace(list, idx, capacity, cancelledBy, requestId, nowMs, dirtyIds, events) {
+    var r = copy(list[idx]);
+    r.status = STATUS.CANCELLED;
+    r.cancelledMs = nowMs;
+    r.cancelledBy = cancelledBy;
+    r.cancelRequestId = requestId;
+    resetNotify(r, NOTIFY_KIND.CANCELLED);
+    list[idx] = r;
+    addDirty(dirtyIds, r.reservationId);
+    events.push({ action: 'CANCEL', reservationId: r.reservationId, detail: requestId });
+    promoteInPlace(list, capacity, nowMs, dirtyIds, events);
+  }
+
+  /**
+   * state = {reservations, replies, ledger, capacity}. requests = snapshots of connector rows:
+   * {id, kind, source, slackUser, submittedMs, name, error}. A request whose source is already in the ledger is
+   * skipped. Status requests are processed last.
+   */
+  function processRequests(state, requests, nowMs) {
     var promoted = promoteWaitlist(state.reservations, state.capacity, nowMs);
     var list = promoted.reservations;
     var dirtyIds = promoted.dirtyIds.slice();
     var events = promoted.events.slice();
+    var replies = state.replies.slice();
+    var replyDirtyIds = [];
     var ledgerEntries = [];
 
+    var done = {};
+    var ledgerIds = {};
     var maxLedgerMs = -Infinity;
-    for (var i = 0; i < (state.ledger || []).length; i++) {
-      if (state.ledger[i].submittedMs > maxLedgerMs) maxLedgerMs = state.ledger[i].submittedMs;
+    for (var i = 0; i < state.ledger.length; i++) {
+      var old = state.ledger[i];
+      done[old.source] = true;
+      ledgerIds[old.requestId] = true;
+      if (old.kind === KIND.REGISTRATION && old.outcome !== OUTCOME.REJECTED && old.submittedMs > maxLedgerMs) {
+        maxLedgerMs = old.submittedMs;
+      }
     }
-    var seen = ledgerIdSet(state.ledger);
-    var ordered = responses.slice().sort(compareSubmissions);
 
+    function addReply(request, kind) {
+      if (findIndexById(replies, request.requestId) !== -1) return false;
+      var reply = newReply(request, list, nowMs);
+      if (kind) reply.notifyKind = kind;
+      replies.push(reply);
+      replyDirtyIds.push(request.requestId);
+      return true;
+    }
+
+    var ordered = requests.slice().sort(requestOrder);
     for (var j = 0; j < ordered.length; j++) {
-      var resp = ordered[j];
-      if (seen[resp.responseId] === true) continue;
-      seen[resp.responseId] = true;
+      var raw = ordered[j];
+      if (done[raw.source] === true) continue;
+      done[raw.source] = true;
 
-      var email = normalizeEmail(resp.email);
+      var request = copy(raw);
+      request.name = cellText(raw.name).slice(0, LIMITS.NAME_MAX_LEN);
+      request.requestId = freeRequestId(request, ledgerIds, raw.error ? [] : list.concat(replies));
+      ledgerIds[request.requestId] = true;
       var entry = {
-        responseId: resp.responseId,
-        submittedMs: resp.submittedMs,
-        email: email,
-        name: cellText(resp.name).slice(0, LIMITS.NAME_MAX_LEN),
+        requestId: request.requestId,
+        kind: request.kind,
+        submittedMs: request.submittedMs,
+        slackUser: request.slackUser,
+        name: request.name,
         processedMs: nowMs,
         outcome: '',
         reservationId: '',
-        note: ''
+        note: '',
+        source: request.source
       };
 
-      if (email === '') {
+      if (request.error) {
         entry.outcome = OUTCOME.REJECTED;
-        entry.note = 'missing email';
-      } else {
-        var existing = null;
-        var activeSameEmail = null;
-        for (var k = 0; k < list.length; k++) {
-          if (list[k].reservationId === resp.responseId) existing = list[k];
-          if (activeSameEmail === null && list[k].email === email && isActive(list[k].status)) {
-            activeSameEmail = list[k];
-          }
-        }
-        if (existing !== null) {
-          entry.outcome = OUTCOME.CREATED;
-          entry.reservationId = existing.reservationId;
+        entry.note = request.error;
+        events.push({ action: 'REJECTED', reservationId: '', detail: request.requestId + ': ' + request.error });
+      } else if (request.kind === KIND.STATUS) {
+        entry.outcome = OUTCOME.ANSWERED;
+        if (!addReply(request)) entry.note = 'RECOVERED';
+      } else if (request.kind === KIND.CANCEL) {
+        var applied = cancelledByRequest(list, request);
+        var target = cancellableIndex(list, request.slackUser, request.submittedMs);
+        if (applied !== null) {
+          entry.outcome = OUTCOME.CANCELLED;
+          entry.reservationId = applied.reservationId;
           entry.note = 'RECOVERED';
-        } else if (activeSameEmail !== null) {
+        } else if (findIndexById(replies, request.requestId) !== -1) {
+          entry.outcome = OUTCOME.ANSWERED;
+          entry.note = 'RECOVERED';
+        } else if (target !== -1) {
+          entry.outcome = OUTCOME.CANCELLED;
+          entry.reservationId = list[target].reservationId;
+          cancelInPlace(list, target, state.capacity, request.slackUser, request.requestId, nowMs, dirtyIds, events);
+        } else {
+          // Nothing to cancel: answer with the current status.
+          entry.outcome = OUTCOME.ANSWERED;
+          var current = activeReservation(list, request.slackUser);
+          var checkedIn = current !== null && current.status === STATUS.CHECKED_IN;
+          addReply(request, checkedIn ? NOTIFY_KIND.CANCEL_REFUSED : '');
+        }
+      } else {
+        var existing = findIndexById(list, request.requestId);
+        var active = activeReservation(list, request.slackUser);
+        var replied = findIndexById(replies, request.requestId) !== -1;
+        if (existing !== -1) {
+          entry.outcome = OUTCOME.CREATED;
+          entry.reservationId = request.requestId;
+          entry.note = 'RECOVERED';
+        } else if (replied) {
+          // This request was already answered as a duplicate. A reservation under its ID would share the reply's key.
           entry.outcome = OUTCOME.DUPLICATE;
-          entry.reservationId = activeSameEmail.reservationId;
+          entry.reservationId = active === null ? '' : active.reservationId;
+          entry.note = 'RECOVERED';
+        } else if (active !== null) {
+          entry.outcome = OUTCOME.DUPLICATE;
+          entry.reservationId = active.reservationId;
+          addReply(request);
         } else {
           var status = occupiedCount(list) < state.capacity ? STATUS.CONFIRMED : STATUS.WAITLISTED;
-          var created = newReservation(resp, email, status, nowMs);
-          list.push(created);
-          addDirty(dirtyIds, created.reservationId);
+          list.push(newReservation(request, status, nowMs));
+          addDirty(dirtyIds, request.requestId);
           entry.outcome = OUTCOME.CREATED;
-          entry.reservationId = created.reservationId;
+          entry.reservationId = request.requestId;
         }
-      }
-
-      if (resp.submittedMs < maxLedgerMs) {
-        entry.note = entry.note ? entry.note + '; LATE' : 'LATE';
-        events.push({
-          action: 'LATE_ORDER',
-          reservationId: entry.reservationId,
-          detail: 'response ' + resp.responseId
-        });
+        if (request.submittedMs < maxLedgerMs) {
+          entry.note = entry.note ? entry.note + '; LATE' : 'LATE';
+          events.push({ action: 'LATE_ORDER', reservationId: entry.reservationId, detail: request.requestId });
+        }
       }
       ledgerEntries.push(entry);
     }
 
-    return { reservations: list, dirtyIds: dirtyIds, ledgerEntries: ledgerEntries, events: events };
+    return {
+      reservations: list,
+      dirtyIds: dirtyIds,
+      replies: replies,
+      replyDirtyIds: replyDirtyIds,
+      ledgerEntries: ledgerEntries,
+      events: events
+    };
   }
 
   // ====
-  // Cancellation, check-in, search
+  // Cancellation and check-in
   // ====
 
   function findIndexById(reservations, reservationId) {
@@ -532,31 +644,21 @@ var SeatCore = (function () {
     if (reservations[idx].status === STATUS.CHECKED_IN) return noop('CHECKED_IN');
 
     var list = reservations.slice();
-    var r = copy(list[idx]);
-    r.status = STATUS.CANCELLED;
-    r.cancelledMs = nowMs;
-    r.cancelledBy = normalizeEmail(actorEmail);
-    resetNotify(r, NOTIFY_KIND.CANCELLED);
-    list[idx] = r;
-    var dirtyIds = [r.reservationId];
-    var events = [{ action: 'CANCEL', reservationId: r.reservationId, detail: '' }];
-    var promoteEvents = [];
-    promoteInPlace(list, capacity, nowMs, dirtyIds, promoteEvents);
+    var dirtyIds = [];
+    var events = [];
+    cancelInPlace(list, idx, capacity, normalizeEmail(actorEmail), '', nowMs, dirtyIds, events);
     var promoted = [];
-    for (var i = 0; i < promoteEvents.length; i++) promoted.push(promoteEvents[i].reservationId);
-    return {
-      result: { ok: true, promoted: promoted },
-      reservations: list,
-      dirtyIds: dirtyIds,
-      events: events.concat(promoteEvents)
-    };
+    for (var i = 0; i < events.length; i++) {
+      if (events[i].action === 'PROMOTE') promoted.push(events[i].reservationId);
+    }
+    return { result: { ok: true, promoted: promoted }, reservations: list, dirtyIds: dirtyIds, events: events };
   }
 
   function toAttendeeView(r) {
     return {
       reservationId: r.reservationId,
       name: r.name,
-      email: r.email,
+      slackUser: r.slackUser,
       status: r.status,
       checkedInAt: isBlank(r.checkedInMs) ? null : new Date(r.checkedInMs).toISOString(),
       checkedInBy: r.checkedInBy
@@ -589,31 +691,6 @@ var SeatCore = (function () {
       dirtyIds: [r.reservationId],
       events: [{ action: 'CHECK_IN', reservationId: r.reservationId, detail: '' }]
     };
-  }
-
-  function searchRoster(reservations, query, limit) {
-    var q = String(query === null || query === undefined ? '' : query).trim().toLowerCase();
-    if (q.length < LIMITS.SEARCH_MIN_LEN) return [];
-    var max = limit === undefined || limit === null ? LIMITS.SEARCH_LIMIT : limit;
-    var matches = [];
-    for (var i = 0; i < reservations.length; i++) {
-      var r = reservations[i];
-      var name = String(r.name || '').toLowerCase();
-      var email = String(r.email || '').toLowerCase();
-      if (name.indexOf(q) !== -1 || email.indexOf(q) !== -1) {
-        matches.push({ key1: name, key2: email, r: r });
-      }
-    }
-    matches.sort(function (a, b) {
-      if (a.key1 < b.key1) return -1;
-      if (a.key1 > b.key1) return 1;
-      if (a.key2 < b.key2) return -1;
-      if (a.key2 > b.key2) return 1;
-      return 0;
-    });
-    var out = [];
-    for (var j = 0; j < matches.length && j < max; j++) out.push(toAttendeeView(matches[j].r));
-    return out;
   }
 
   // ====
@@ -652,7 +729,7 @@ var SeatCore = (function () {
       c.notifyClaimedMs = nowMs;
       list[eligible[j]] = c;
       dirtyIds.push(c.reservationId);
-      claims.push({ reservationId: c.reservationId, email: c.email, name: c.name, kind: c.notifyKind });
+      claims.push({ reservationId: c.reservationId, slackUser: c.slackUser, name: c.name, kind: c.notifyKind });
     }
     return { claims: claims, reservations: list, dirtyIds: dirtyIds };
   }
@@ -733,7 +810,7 @@ var SeatCore = (function () {
       .replace(/>/g, '&gt;');
   }
 
-  var SEAT_CONFIRMED_LINE = 'Your seat is confirmed. At the door, give your name or work email.';
+  var SEAT_CONFIRMED_LINE = 'Your seat is confirmed. At the door, give your name.';
 
   var MESSAGE_TEMPLATES = {
     CONFIRMED: {
@@ -756,8 +833,17 @@ var SeatCore = (function () {
     },
     CANCELLED: {
       title: 'Cancelled: ',
-      lines: ['Your reservation has been cancelled by the organizers.']
-    }
+      lines: ['Your reservation has been cancelled.']
+    },
+    STATUS_CONFIRMED: { title: 'Status: ', lines: ['Your status is CONFIRMED. ' + SEAT_CONFIRMED_LINE] },
+    STATUS_WAITLISTED: {
+      title: 'Status: ',
+      lines: ['Your status is WAITLISTED. Being on the waitlist does not guarantee admission.']
+    },
+    STATUS_CHECKED_IN: { title: 'Status: ', lines: ['Your status is CHECKED_IN.'] },
+    STATUS_CANCELLED: { title: 'Status: ', lines: ['Your reservation is CANCELLED. You can register again.'] },
+    STATUS_NO_REGISTRATION: { title: 'Status: ', lines: ['We have no registration for you.'] },
+    CANCEL_REFUSED: { title: 'Not cancelled: ', lines: ['You are already checked in, so you cannot cancel.'] }
   };
 
   function buildSlackMessage(claim, config) {
@@ -766,7 +852,8 @@ var SeatCore = (function () {
     }
     var t = MESSAGE_TEMPLATES[claim.kind];
     var eventName = slackEscape(config.eventName);
-    var lines = ['*' + t.title + eventName + '*', 'Hi ' + slackEscape(claim.name) + ','];
+    var greeting = claim.name ? 'Hi ' + slackEscape(claim.name) + ',' : 'Hi,';
+    var lines = ['*' + t.title + eventName + '*', greeting];
     lines = lines.concat(t.lines);
     lines.push('Event: ' + eventName);
     lines.push('Date: ' + slackEscape(config.eventDate));
@@ -820,7 +907,8 @@ var SeatCore = (function () {
     NOTIFY_KIND: NOTIFY_KIND,
     NOTIFY_STATUS: NOTIFY_STATUS,
     OUTCOME: OUTCOME,
-    ROLE: ROLE,
+    KIND: KIND,
+    INTAKE: INTAKE,
     TABS: TABS,
     COLUMNS: COLUMNS,
     LIMITS: LIMITS,
@@ -832,17 +920,14 @@ var SeatCore = (function () {
     recordToRow: recordToRow,
     columnRuns: columnRuns,
     parseConfig: parseConfig,
-    parseStaff: parseStaff,
-    resolveRole: resolveRole,
     compareSubmissions: compareSubmissions,
     occupiedCount: occupiedCount,
     promoteWaitlist: promoteWaitlist,
-    selectReadyResponses: selectReadyResponses,
-    ingestResponses: ingestResponses,
+    statusFor: statusFor,
+    processRequests: processRequests,
     cancelReservation: cancelReservation,
     checkIn: checkIn,
     toAttendeeView: toAttendeeView,
-    searchRoster: searchRoster,
     claimNotifications: claimNotifications,
     recordNotificationResults: recordNotificationResults,
     failPendingNotifications: failPendingNotifications,

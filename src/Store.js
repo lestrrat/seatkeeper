@@ -1,5 +1,5 @@
 /**
- * Store: Sheet, Form, and Properties I/O. All functions are private (underscore suffix). Column mapping goes through
+ * Store: Sheet and Properties I/O. All functions are private (underscore suffix). Column mapping goes through
  * SeatCore. Every write here must run inside withScriptLock_ (callers own the lock).
  */
 
@@ -69,7 +69,7 @@ function readTable_(ss, tabName) {
     if (!rowHasSpecValue_(grid.rows[i], grid.runs)) continue;
     var record = SeatCore.rowToRecord(grid.columns, grid.headerRow, grid.rows[i]);
     records.push(record);
-    if (tabName === SeatCore.TABS.RESERVATIONS) rowNumberById[record.reservationId] = i + 2;
+    if (record.reservationId !== undefined) rowNumberById[record.reservationId] = i + 2;
   }
   return {
     sheet: grid.sheet,
@@ -153,32 +153,24 @@ function readConfig_(ss) {
   return SeatCore.parseConfig(sheet.getDataRange().getDisplayValues());
 }
 
-function readStaff_(ss) {
-  return SeatCore.parseStaff(readTable_(ss, SeatCore.TABS.STAFF).records);
-}
-
-function readFormResponses_() {
-  var formId = getProp_('FORM_ID');
-  if (!formId) throw new Error('Seatkeeper is not set up. Run setup.');
-  var nameItemId = getProp_('NAME_ITEM_ID');
-  var responses = FormApp.openById(formId).getResponses();
-  return responses.map(function (resp) {
-    var name = '';
-    var items = resp.getItemResponses();
-    for (var i = 0; i < items.length; i++) {
-      if (String(items[i].getItem().getId()) === nameItemId) {
-        var v = items[i].getResponse();
-        name = v === null || v === undefined ? '' : String(v);
-        break;
-      }
-    }
-    return {
-      responseId: resp.getId(),
-      submittedMs: resp.getTimestamp().getTime(),
-      email: resp.getRespondentEmail(),
-      name: name
-    };
+// Connector rows as request snapshots. Read-only: Seatkeeper never writes to an intake tab.
+function readRequests_(ss, kind) {
+  var intake = SeatCore.INTAKE[kind];
+  var width = intake.headers.length;
+  var sheet = ss.getSheetByName(intake.tab);
+  var header = sheet && sheet.getLastColumn() >= width ? sheet.getRange(1, 1, 1, width).getValues()[0] : [];
+  var matches = intake.headers.every(function (h, i) { return String(header[i]).trim() === h; });
+  if (!matches) {
+    throw new Error('Sheet "' + intake.tab + '" must start with columns: ' + intake.headers.join(', ') + '.');
+  }
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+  var requests = [];
+  sheet.getRange(2, 1, lastRow - 1, width).getValues().forEach(function (values, i) {
+    if (values.every(isBlankCell_)) return;
+    requests.push(WorkflowIntake.snapshot(kind, i + 2, values));
   });
+  return requests;
 }
 
 // Every stored time: whole seconds.
@@ -186,7 +178,7 @@ function nowMs_() {
   return Math.floor(clockMs_() / 1000) * 1000;
 }
 
-// Raw clock for the settle cutoff, leases, and Slack backoff. Tests override nowMs_ and clockMs_.
+// Raw clock for leases and Slack backoff. Tests override nowMs_ and clockMs_.
 function clockMs_() {
   return Date.now();
 }

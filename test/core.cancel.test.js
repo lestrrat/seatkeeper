@@ -9,7 +9,7 @@ const NOW = T0 + 60_000;
 
 function reservation(id, ms, status, extra) {
   return {
-    reservationId: id, email: id + '@example.com', name: 'Name ' + id, status, submittedMs: ms, createdMs: T0,
+    reservationId: id, slackUser: 'U' + id, name: 'Name ' + id, status, submittedMs: ms, createdMs: T0,
     confirmedMs: status === 'CONFIRMED' ? T0 : null, cancelledMs: null, cancelledBy: '', checkedInMs: null,
     checkedInBy: '', notifyKind: status, notifyStatus: 'SENT', notifyAttempts: 1, notifyClaimedMs: null,
     notifyLastAttemptMs: T0, notifyError: '', ...extra,
@@ -35,7 +35,8 @@ function fullEvent() {
   ];
 }
 
-const newcomer = { responseId: 'n', submittedMs: T0 + 50, email: 'n@example.com', name: 'New' };
+const newcomer = { id: 'n', kind: 'registration', source: 'n', slackUser: 'UN', submittedMs: T0 + 50, name: 'New',
+  error: '' };
 
 function assertPromotedOldest(list) {
   const res = byId(list);
@@ -50,13 +51,13 @@ function assertPromotedOldest(list) {
 test('AT3: cancel then ingest promotes the oldest waitlisted and waitlists the newcomer', () => {
   const cancelled = cancelFrozen(fullEvent(), 1, 'c1', 'Org@Example.com', NOW);
   assert.deepEqual(cancelled.result, { ok: true, promoted: ['w1'] });
-  const ingested = SeatCore.ingestResponses({ reservations: cancelled.reservations, ledger: [], capacity: 1 },
+  const ingested = SeatCore.processRequests({ reservations: cancelled.reservations, replies: [], ledger: [], capacity: 1 },
     [newcomer], NOW + 1000);
   assertPromotedOldest(ingested.reservations);
 });
 
 test('AT3: ingest then cancel promotes the oldest waitlisted and keeps the newcomer waitlisted', () => {
-  const ingested = SeatCore.ingestResponses({ reservations: fullEvent(), ledger: [], capacity: 1 }, [newcomer], NOW);
+  const ingested = SeatCore.processRequests({ reservations: fullEvent(), replies: [], ledger: [], capacity: 1 }, [newcomer], NOW);
   assert.equal(byId(ingested.reservations).n.status, 'WAITLISTED');
   const cancelled = cancelFrozen(ingested.reservations, 1, 'c1', 'org@example.com', NOW + 1000);
   assert.deepEqual(cancelled.result, { ok: true, promoted: ['w1'] });

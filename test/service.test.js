@@ -20,26 +20,31 @@ function setup(opts) {
   env.ss = () => ctx.SpreadsheetApp.openById(state.properties.SPREADSHEET_ID);
   env.reservations = () => plain(ctx.readTable_(env.ss(), 'Reservations').records);
   env.byId = () => Object.fromEntries(env.reservations().map((r) => [r.reservationId, r]));
-  env.ledger = () => plain(ctx.readTable_(env.ss(), 'Responses').records);
+  env.ledger = () => plain(ctx.readTable_(env.ss(), 'Requests').records);
+  env.replies = () => plain(ctx.readTable_(env.ss(), 'Replies').records);
+  // Appends connector rows the way Slack writes them, `ago` ms before T.
+  env.register = (user, ago, name) => state.appendRequest('registration',
+    ['<@' + user + '>', new Date(T - ago).toISOString(), name === undefined ? 'Name ' + user : name]);
+  env.status = (user, ago) => state.appendRequest('status', ['<@' + user + '>', new Date(T - ago).toISOString()]);
+  env.intake = () => plain([state.sheetData('Registration requests'), state.sheetData('Status requests')]);
   env.log = () => plain(ctx.readTable_(env.ss(), 'Log').records);
   return env;
 }
 
 function reservation(id, i, extra) {
   return {
-    reservationId: id, email: id + '@example.com', name: 'Name ' + id, status: 'CONFIRMED', submittedMs: T - 100_000 + i,
+    reservationId: id, slackUser: 'U' + id, name: 'Name ' + id, status: 'CONFIRMED', submittedMs: T - 100_000 + i,
     createdMs: T - 50_000, confirmedMs: T - 50_000, cancelledMs: null, cancelledBy: '', checkedInMs: null,
     checkedInBy: '', notifyKind: 'CONFIRMED', notifyStatus: 'PENDING', notifyAttempts: 0, notifyClaimedMs: null,
     notifyLastAttemptMs: null, notifyError: '', ...extra,
   };
 }
 
-// Seeds Reservations (bypassing enforcement) and registers each email with fake Slack as 'U' + id.
+// Seeds Reservations, bypassing enforcement.
 function seedReservations(state, records) {
   state.seedSheet('Reservations', [RES_HEADERS, ...records.map((r) =>
     SeatCore.recordToRow(SeatCore.COLUMNS.Reservations, RES_HEADERS, r)
       .map((v) => (typeof v === 'string' && v.startsWith("'") ? v.slice(1) : v)))]);
-  for (const r of records) state.slack.users[r.email] = 'U' + r.reservationId;
 }
 
 function pendingRows(n) {
@@ -52,9 +57,11 @@ function checkSend(state) {
 }
 
 function sendingCountInSheet(state) {
-  const data = state.sheetData('Reservations');
-  const col = data[0].indexOf('notify_status');
-  return data.slice(1).filter((row) => row[col] === 'SENDING').length;
+  return ['Reservations', 'Replies'].reduce((n, tab) => {
+    const data = state.sheetData(tab);
+    const col = data[0].indexOf('notify_status');
+    return n + data.slice(1).filter((row) => row[col] === 'SENDING').length;
+  }, 0);
 }
 
 function postCount(state) {
@@ -65,70 +72,204 @@ function dmsTo(state, id) {
   return state.slack.dms.filter((d) => d.channel === 'U' + id).length;
 }
 
+const R2 = 'registration:000000000002';
+const R3 = 'registration:000000000003';
+const R4 = 'registration:000000000004';
+const S2 = 'status:000000000002';
+
 // ---- Processing ----
 
-test('AT1 service: one seat left, earlier submission confirmed even though seeded second', () => {
+test('AT1 service: one seat left, earlier start time confirmed even though its row is second', () => {
   const env = setup({ capacity: 2 });
   seedReservations(env.state, [reservation('r0', 0, { notifyStatus: 'SENT' })]);
-  env.state.seedResponse({ id: 'late', ms: T - 5000, email: 'b@example.com', name: 'B' });
-  env.state.seedResponse({ id: 'early', ms: T - 6000, email: 'a@example.com', name: 'A' });
+  env.register('UB', 5000);
+  env.register('UA', 6000);
   const counts = env.ctx.processPending_('system');
-  assert.deepEqual(plain(counts), { created: 2, duplicates: 0, rejected: 0 });
+  assert.deepEqual(plain(counts), { created: 2, duplicates: 0, cancelled: 0, answered: 0, rejected: 0 });
   const res = env.byId();
-  assert.equal(res.early.status, 'CONFIRMED');
-  assert.equal(res.late.status, 'WAITLISTED');
-  assert.equal(res.early.notifyStatus, 'PENDING');
+  assert.equal(res[R3].status, 'CONFIRMED');
+  assert.equal(res[R2].status, 'WAITLISTED');
+  assert.equal(res[R3].notifyStatus, 'PENDING');
+  assert.equal(env.state.lock.holds.length, 1, 'read, allocate and write under one lock hold');
 });
 
-test('AT2 service: processPending_ twice leaves Reservations identical and one ledger row per response', () => {
+test('AT2 service: processPending_ twice leaves records identical, one ledger row per request, intake unchanged', () => {
   const env = setup({ capacity: 1 });
-  env.state.seedResponse({ id: 'a1', ms: T - 9000, email: 'a@example.com', name: 'A' });
-  env.state.seedResponse({ id: 'b1', ms: T - 8000, email: 'b@example.com', name: 'B' });
-  env.state.seedResponse({ id: 'a2', ms: T - 7000, email: 'A@example.com', name: 'A again' });
+  env.register('UA', 9000);
+  env.register('UB', 8000);
+  env.register('UA', 7000, 'A again');
+  const intake = env.intake();
   env.ctx.processPending_('system');
   const first = env.reservations();
+  const replies = env.replies();
   env.clock += 60_000;
   env.ctx.processPending_('system');
   assert.deepEqual(env.reservations(), first);
-  const ledger = env.ledger();
-  assert.equal(ledger.length, 3);
-  assert.deepEqual(ledger.map((e) => [e.responseId, e.outcome, e.reservationId]),
-    [['a1', 'CREATED', 'a1'], ['b1', 'CREATED', 'b1'], ['a2', 'DUPLICATE', 'a1']]);
-  assert.deepEqual(first.map((r) => [r.reservationId, r.status]), [['a1', 'CONFIRMED'], ['b1', 'WAITLISTED']]);
+  assert.deepEqual(env.replies(), replies);
+  assert.deepEqual(env.ledger().map((e) => [e.requestId, e.outcome, e.reservationId]),
+    [[R2, 'CREATED', R2], [R3, 'CREATED', R3], [R4, 'DUPLICATE', R2]]);
+  assert.deepEqual(first.map((r) => [r.reservationId, r.status]), [[R2, 'CONFIRMED'], [R3, 'WAITLISTED']]);
+  assert.deepEqual(replies.map((r) => [r.reservationId, r.slackUser, r.notifyKind]), [[R4, 'UA', 'STATUS_CONFIRMED']]);
+  assert.deepEqual(env.intake(), intake);
 });
 
-test('AT2 service: runScheduled_ timer twice gives identical Reservations and one DM per reservation', () => {
+test('AT2 service: runScheduled_ twice gives identical records and one DM per notice', () => {
   const env = setup({ capacity: 1 });
-  env.state.seedResponse({ id: 'a1', ms: T - 9000, email: 'a@example.com', name: 'A' });
-  env.state.seedResponse({ id: 'b1', ms: T - 8000, email: 'b@example.com', name: 'B' });
-  env.ctx.runScheduled_(env.clock, 'timer');
+  env.register('UA', 9000);
+  env.register('UB', 8000);
+  env.ctx.runScheduled_(env.clock);
   const first = env.reservations();
-  env.ctx.runScheduled_(env.clock, 'timer');
+  env.ctx.runScheduled_(env.clock);
   assert.deepEqual(env.reservations(), first);
   assert.deepEqual(first.map((r) => r.notifyStatus), ['SENT', 'SENT']);
-  assert.equal(env.state.slack.dms.length, 2);
-  assert.equal(dmsTo(env.state, 'a1'), 1);
-  assert.equal(dmsTo(env.state, 'b1'), 1);
-  assert.ok(env.state.slack.dms.find((d) => d.channel === 'Ua1').text.startsWith('*Confirmed: Example event*'));
-  assert.ok(env.state.slack.dms.find((d) => d.channel === 'Ub1').text.startsWith('*Waitlisted: Example event*'));
+  assert.deepEqual(env.state.slack.dms.map((d) => [d.channel, d.text.split('\n')[0]]),
+    [['UA', '*Confirmed: Example event*'], ['UB', '*Waitlisted: Example event*']]);
   checkSend(env.state);
+});
+
+test('a status reply goes only to the requester and names nobody else', () => {
+  const env = setup({ capacity: 1 });
+  seedReservations(env.state, [reservation('a', 0, { notifyStatus: 'SENT' }),
+    reservation('b', 1, { slackUser: 'UB', status: 'WAITLISTED', notifyStatus: 'SENT' })]);
+  env.status('UB', 1000);
+  env.status('UZ', 900);
+  env.ctx.runScheduled_(env.clock);
+  assert.deepEqual(env.state.slack.dms.map((d) => d.channel), ['UB', 'UZ']);
+  const [mine, nobody] = env.state.slack.dms.map((d) => d.text);
+  assert.match(mine, /Your status is WAITLISTED/);
+  assert.match(mine, /Hi Name b,/);
+  assert.match(nobody, /We have no registration for you\./);
+  assert.ok(!/Name a\b/.test(mine) && !/Name [ab]\b/.test(nobody), 'no other record in a reply');
+  assert.deepEqual(env.replies().map((r) => r.notifyStatus), ['SENT', 'SENT']);
+  checkSend(env.state);
+});
+
+test('a status request in the same run as its registration reports the new seat', () => {
+  const env = setup({ capacity: 1 });
+  env.register('UA', 1000);
+  env.status('UA', 500);
+  env.ctx.runScheduled_(env.clock);
+  assert.deepEqual(env.replies().map((r) => r.notifyKind), ['STATUS_CONFIRMED']);
+  assert.equal(env.state.slack.dms.length, 2);
+  checkSend(env.state);
+});
+
+test('status and cancellation rows are read before registration rows', () => {
+  const env = setup();
+  const reads = [];
+  const orig = env.ctx.readRequests_;
+  env.ctx.readRequests_ = (ss, kind) => { reads.push(kind); return orig(ss, kind); };
+  env.ctx.processPending_('system');
+  assert.deepEqual(reads, ['status', 'cancel', 'registration']);
+});
+
+test('a cancellation row cancels, promotes, and DMs both attendees once', () => {
+  const env = setup({ capacity: 1 });
+  env.register('UA', 9000);
+  env.register('UB', 8000);
+  env.ctx.runScheduled_(env.clock);
+  env.state.appendRequest('cancel', ['<@UA>', new Date(T - 1000).toISOString()]);
+  const counts = env.ctx.processPending_('system');
+  assert.equal(counts.cancelled, 1);
+  assert.deepEqual(env.reservations().map((r) => [r.slackUser, r.status, r.notifyKind, r.notifyStatus]),
+    [['UA', 'CANCELLED', 'CANCELLED', 'PENDING'], ['UB', 'CONFIRMED', 'PROMOTED', 'PENDING']]);
+  env.clock += 300_000;
+  assert.equal(env.ctx.sendPendingNotifications_(env.clock).sent, 2);
+  assert.equal(env.ctx.processPending_('system').cancelled, 0);
+});
+
+test('a late row is processed on discovery, logged, and takes no seat already assigned', () => {
+  const env = setup({ capacity: 1 });
+  env.register('UA', 1000);
+  env.ctx.processPending_('system');
+  env.register('UB', 50_000);
+  env.clock += 300_000;
+  env.ctx.processPending_('system');
+  assert.deepEqual(env.reservations().map((r) => [r.slackUser, r.status]), [['UA', 'CONFIRMED'], ['UB', 'WAITLISTED']]);
+  assert.equal(env.ledger()[1].note, 'LATE');
+  assert.deepEqual(env.log().filter((e) => e.action === 'LATE_ORDER').map((e) => e.reservationId), [R3]);
+});
+
+test('a rejected row is logged once without its contents, and processed after it is corrected', () => {
+  const env = setup();
+  env.state.appendRequest('registration', ['@someone', new Date(T - 1000).toISOString(), 'Sam']);
+  env.ctx.processPending_('system');
+  env.ctx.processPending_('system');
+  assert.deepEqual(env.reservations(), []);
+  assert.deepEqual(env.ledger().map((e) => [e.requestId, e.outcome, e.note]),
+    [[R2, 'REJECTED', 'slack_user is not a member ID']]);
+  const logged = env.log().filter((e) => e.action === 'REJECTED');
+  assert.deepEqual(logged.map((e) => e.detail), [R2 + ': slack_user is not a member ID']);
+  env.state.sheetData('Registration requests')[1][0] = '<@UA>';
+  env.ctx.processPending_('system');
+  assert.deepEqual(env.reservations().map((r) => [r.reservationId, r.slackUser]), [[R2 + '~2', 'UA']]);
+});
+
+test('deleting a processed row neither repeats moved rows nor loses a new row on a reused number', () => {
+  const env = setup();
+  env.register('UA', 9000);
+  env.register('UB', 8000);
+  env.ctx.processPending_('system');
+  env.state.sheetData('Registration requests').splice(1, 1);
+  env.register('UC', 1000);
+  env.ctx.processPending_('system');
+  env.ctx.processPending_('system');
+  assert.deepEqual(env.reservations().map((r) => [r.reservationId, r.slackUser]),
+    [[R2, 'UA'], [R3, 'UB'], [R3 + '~2', 'UC']]);
+  assert.equal(env.ledger().length, 3);
+});
+
+// Runs processPending_ with the first write to `tab` failing, then again with Sheets healthy.
+function interruptedAt(env, tab) {
+  const orig = env.ctx.writeBlock_;
+  env.ctx.writeBlock_ = (sheet, ...rest) => {
+    if (sheet.getName() === tab) throw new Error('interrupted');
+    return orig(sheet, ...rest);
+  };
+  assert.throws(() => env.ctx.processPending_('system'), { message: 'interrupted' });
+  env.ctx.writeBlock_ = orig;
+  env.clock += 1000;
+  env.ctx.processPending_('system');
+}
+
+test('recovery: interrupted before the replies write, nothing is allocated twice and the duplicate is answered', () => {
+  const env = setup({ capacity: 1 });
+  env.register('UA', 9000);
+  env.register('UA', 8000);
+  env.register('UB', 7000);
+  interruptedAt(env, 'Replies');
+  assert.deepEqual(env.reservations().map((r) => [r.reservationId, r.status]), [[R2, 'CONFIRMED'], [R4, 'WAITLISTED']]);
+  assert.deepEqual(env.replies().map((r) => r.reservationId), [R3]);
+  assert.deepEqual(env.ledger().map((e) => [e.requestId, e.outcome, e.note]),
+    [[R2, 'CREATED', 'RECOVERED'], [R3, 'DUPLICATE', ''], [R4, 'CREATED', 'RECOVERED']]);
+});
+
+test('recovery: interrupted before the ledger write, reservations and replies are reconciled', () => {
+  const env = setup({ capacity: 1 });
+  env.register('UA', 9000);
+  env.register('UA', 8000);
+  env.status('UA', 7000);
+  interruptedAt(env, 'Requests');
+  assert.deepEqual(env.reservations().map((r) => r.reservationId), [R2]);
+  assert.deepEqual(env.replies().map((r) => r.reservationId), [R3, S2]);
+  assert.deepEqual(env.ledger().map((e) => [e.requestId, e.note]), [[R2, 'RECOVERED'], [R3, 'RECOVERED'], [S2, 'RECOVERED']]);
 });
 
 test('AT4 service: two checkIn_ calls give one CHECK_IN log row and the same checkedInAt', () => {
   const env = setup();
   seedReservations(env.state, [reservation('a', 0, { notifyStatus: 'SENT' })]);
-  const first = plain(env.ctx.checkIn_('a', 'Staff@example.com'));
+  const first = plain(env.ctx.checkIn_('a', 'Owner@example.com'));
   env.clock += 7000;
-  const second = plain(env.ctx.checkIn_('a', 'org@example.com'));
+  const second = plain(env.ctx.checkIn_('a', 'other@example.com'));
   assert.equal(first.ok, true);
   assert.equal(first.alreadyCheckedIn, false);
   assert.equal(second.alreadyCheckedIn, true);
   assert.equal(second.attendee.checkedInAt, first.attendee.checkedInAt);
-  assert.equal(second.attendee.checkedInBy, 'staff@example.com');
+  assert.equal(second.attendee.checkedInBy, 'owner@example.com');
   assert.equal(first.attendee.checkedInAt, new Date(T).toISOString());
   const checkins = env.log().filter((e) => e.action === 'CHECK_IN');
   assert.equal(checkins.length, 1);
-  assert.equal(checkins[0].actor, 'staff@example.com');
+  assert.equal(checkins[0].actor, 'owner@example.com');
   assert.equal(env.byId().a.checkedInMs, T);
 });
 
@@ -140,34 +281,15 @@ test('checkIn_ throws LOCK_BUSY when the lock is busy', () => {
   assert.deepEqual(env.state.lock.attempts, [{ timeoutMs: 15000, ok: false }]);
 });
 
-test('settle cutoff leaves a too-recent response unprocessed', () => {
-  const env = setup();
-  env.state.seedResponse({ id: 'ok', ms: T - L.SETTLE_MS, email: 'a@example.com', name: 'A' });
-  env.state.seedResponse({ id: 'recent', ms: T - L.SETTLE_MS + 1, email: 'b@example.com', name: 'B' });
-  env.ctx.processPending_('system');
-  assert.deepEqual(env.ledger().map((e) => e.responseId), ['ok']);
-  assert.deepEqual(env.reservations().map((r) => r.reservationId), ['ok']);
-});
-
-test('the cutoff is taken before the responses are read', () => {
-  const env = setup();
-  // Stamped between the before-read cutoff (T - 3000) and the after-read cutoff (T + 7000).
-  env.state.seedResponse({ id: 'between', ms: T - 2000, email: 'a@example.com', name: 'A' });
-  env.state.onGetResponses = () => { env.clock += 10_000; };
-  env.ctx.processPending_('system');
-  assert.deepEqual(env.ledger(), []);
-  assert.deepEqual(env.reservations(), []);
-});
-
-test('a Config error leaves responses unprocessed, logs ERROR, and runScheduled_ rethrows', () => {
+test('a Config error leaves requests unprocessed, logs ERROR, and runScheduled_ rethrows', () => {
   const env = setup();
   env.state.seedSheet('Config', [['key', 'value'], ['event_name', 'X'], ['event_date', 'D'], ['event_venue', 'V'],
     ['capacity', 'abc']]);
-  env.state.seedResponse({ id: 'a1', ms: T - 9000, email: 'a@example.com', name: 'A' });
-  assert.throws(() => env.ctx.runScheduled_(env.clock, 'timer'), /^Error: Config: capacity must be a whole number/);
+  env.register('UA', 9000);
+  assert.throws(() => env.ctx.runScheduled_(env.clock), /^Error: Config: capacity must be a whole number/);
   assert.deepEqual(env.ledger(), []);
   assert.deepEqual(env.reservations(), []);
-  // Both steps read Config (ingest, then the sender's step A.7), and each logs its own ERROR.
+  // Both steps read Config (processing, then the sender's step A.7), and each logs its own ERROR.
   const errors = env.log().filter((e) => e.action === 'ERROR');
   assert.equal(errors.length, 2);
   for (const e of errors) assert.match(e.detail, /Config: capacity/);
@@ -178,7 +300,7 @@ test('a Config error leaves responses unprocessed, logs ERROR, and runScheduled_
 test('a scheduled error message containing the token is redacted in the console and the ERROR log row', () => {
   const env = setup();
   env.ctx.processPending_ = () => { throw new Error('boom ' + TOKEN); };
-  assert.throws(() => env.ctx.runScheduled_(env.clock, 'timer'), /boom/);
+  assert.throws(() => env.ctx.runScheduled_(env.clock), /boom/);
   assert.equal(env.log().filter((e) => e.action === 'ERROR')[0].detail, 'boom [redacted]');
   assert.ok(env.state.consoleLines.some((l) => l.includes('boom [redacted]')));
   checkSend(env.state);
@@ -189,21 +311,22 @@ test('a token read failure while logging does not hide the original scheduled er
   env.ctx.processPending_ = () => { throw new Error('original failure'); };
   env.ctx.sendPendingNotifications_ = () => ({ sent: 0, failed: 0 });
   env.ctx.getSlackToken_ = () => { throw new Error('properties down'); };
-  assert.throws(() => env.ctx.runScheduled_(env.clock, 'timer'), { message: 'original failure' });
+  assert.throws(() => env.ctx.runScheduled_(env.clock), { message: 'original failure' });
   assert.equal(env.log().filter((e) => e.action === 'ERROR')[0].detail, 'original failure');
 });
 
-test('write order: last Reservations write, then a flush, then the first Responses write', () => {
+test('write order: Reservations, flush, Replies, flush, then the Requests ledger', () => {
   const env = setup();
-  env.state.seedResponse({ id: 'a1', ms: T - 9000, email: 'a@example.com', name: 'A' });
-  env.state.seedResponse({ id: 'b1', ms: T - 8000, email: 'b@example.com', name: 'B' });
+  env.register('UA', 9000);
+  env.register('UA', 8000);
   env.state.writeLog.length = 0;
   env.ctx.processPending_('system');
   const log = env.state.writeLog;
-  const lastRes = log.map((e, i) => (e.sheet === 'Reservations' ? i : -1)).filter((i) => i >= 0).at(-1);
-  const firstResp = log.findIndex((e) => e.sheet === 'Responses');
-  assert.ok(lastRes >= 0 && firstResp > lastRes);
-  assert.ok(log.slice(lastRes + 1, firstResp).some((e) => e.type === 'flush'), 'flush between the two');
+  const first = (tab) => log.findIndex((e) => e.sheet === tab);
+  const flushBetween = (a, b) => log.slice(a + 1, b).some((e) => e.type === 'flush');
+  assert.ok(first('Reservations') >= 0);
+  assert.ok(first('Replies') > first('Reservations') && flushBetween(first('Reservations'), first('Replies')));
+  assert.ok(first('Requests') > first('Replies') && flushBetween(first('Replies'), first('Requests')));
 });
 
 test('cancel_ promotes the oldest waitlisted and writes both rows', () => {
@@ -213,18 +336,18 @@ test('cancel_ promotes the oldest waitlisted and writes both rows', () => {
     reservation('w2', 2, { status: 'WAITLISTED', confirmedMs: null, notifyKind: 'WAITLISTED', notifyStatus: 'SENT' }),
     reservation('w1', 1, { status: 'WAITLISTED', confirmedMs: null, notifyKind: 'WAITLISTED', notifyStatus: 'SENT' }),
   ]);
-  const result = plain(env.ctx.cancel_('c1', 'org@example.com'));
+  const result = plain(env.ctx.cancel_('c1', 'owner@example.com'));
   assert.deepEqual(result, { ok: true, promoted: ['w1'] });
   const res = env.byId();
   assert.equal(res.c1.status, 'CANCELLED');
-  assert.equal(res.c1.cancelledBy, 'org@example.com');
+  assert.equal(res.c1.cancelledBy, 'owner@example.com');
   assert.equal(res.c1.notifyKind, 'CANCELLED');
   assert.equal(res.c1.notifyStatus, 'PENDING');
   assert.equal(res.w1.status, 'CONFIRMED');
   assert.equal(res.w1.notifyKind, 'PROMOTED');
   assert.equal(res.w2.status, 'WAITLISTED');
   assert.deepEqual(env.log().map((e) => [e.actor, e.action, e.reservationId]),
-    [['org@example.com', 'CANCEL', 'c1'], ['org@example.com', 'PROMOTE', 'w1']]);
+    [['owner@example.com', 'CANCEL', 'c1'], ['owner@example.com', 'PROMOTE', 'w1']]);
   const rows = env.state.lock.holds.at(-1).writes.filter((w) => w.sheet === 'Reservations').map((w) => w.row);
   assert.deepEqual(rows.sort(), [2, 4]);
 });
@@ -233,17 +356,9 @@ test('requeueFailed_ moves FAILED rows to PENDING and logs NOTIFY_REQUEUED', () 
   const env = setup();
   seedReservations(env.state, [reservation('a', 0, { notifyStatus: 'FAILED', notifyError: 'token_missing' }),
     reservation('b', 1, { notifyStatus: 'SENT' })]);
-  assert.equal(env.ctx.requeueFailed_('org@example.com'), 1);
+  assert.equal(env.ctx.requeueFailed_('owner@example.com'), 1);
   assert.deepEqual(env.reservations().map((r) => r.notifyStatus), ['PENDING', 'SENT']);
   assert.deepEqual(env.log().map((e) => e.action), ['NOTIFY_REQUEUED']);
-});
-
-test('search_ returns attendee views without taking the lock', () => {
-  const env = setup();
-  seedReservations(env.state, [reservation('alice', 0), reservation('bob', 1)]);
-  const out = plain(env.ctx.search_('ali'));
-  assert.deepEqual(out.map((v) => v.reservationId), ['alice']);
-  assert.deepEqual(env.state.lock.attempts, []);
 });
 
 // ---- Send basics ----
@@ -251,13 +366,12 @@ test('search_ returns attendee views without taking the lock', () => {
 test('AT6 service: each failure kind becomes FAILED with the specified error', () => {
   const cases = [
     ['missing token', (env) => { delete env.state.properties.SLACK_BOT_TOKEN; }, 'token_missing'],
-    ['users_not_found', (env) => { delete env.state.slack.users['r01@example.com']; }, 'lookup: users_not_found'],
-    ['Slack error', (env) => { env.state.slack.overrides = [{ default: true },
+    ['Slack error', (env) => { env.state.slack.overrides = [
       { code: 200, headers: {}, body: { ok: false, error: 'channel_not_found' } }]; }, 'post: channel_not_found'],
     ['429', (env) => { env.state.slack.overrides = [{ code: 429, headers: { 'Retry-After': '30' }, body: '' }]; },
-      'lookup: ratelimited retry_after=30s'],
+      'post: ratelimited retry_after=30s'],
     ['fetch throw', (env) => { env.state.slack.overrides = [{ throw: 'socket hang up' }]; },
-      'lookup: fetch_error socket hang up'],
+      'post: fetch_error socket hang up'],
   ];
   for (const [name, arm, error] of cases) {
     const env = setup();
@@ -274,14 +388,44 @@ test('AT6 service: each failure kind becomes FAILED with the specified error', (
   }
 });
 
-test('30 PENDING rows with a fixed clock: all SENT in one run, 60 calls, 29 pacing sleeps', () => {
+test('failed reservation notices and status replies are both retried without changing the reservation', () => {
+  const env = setup({ capacity: 1 });
+  delete env.state.properties.SLACK_BOT_TOKEN;
+  env.register('UA', 9000);
+  env.status('UA', 8000);
+  env.ctx.runScheduled_(env.clock);
+  const before = env.reservations()[0];
+  assert.deepEqual([before.notifyStatus, env.replies()[0].notifyStatus], ['FAILED', 'FAILED']);
+  env.state.properties.SLACK_BOT_TOKEN = TOKEN;
+  assert.equal(env.ctx.requeueFailed_('owner@example.com'), 2);
+  env.ctx.sendPendingNotifications_(env.clock);
+  const after = env.reservations()[0];
+  assert.deepEqual([after.notifyStatus, env.replies()[0].notifyStatus], ['SENT', 'SENT']);
+  for (const k of ['status', 'submittedMs', 'confirmedMs', 'slackUser']) assert.equal(after[k], before[k], k);
+  assert.deepEqual(env.state.slack.dms.map((d) => d.channel), ['UA', 'UA']);
+  checkSend(env.state);
+});
+
+test('a token-level error on a reservation notice also fails pending replies', () => {
+  const env = setup();
+  env.register('UA', 9000);
+  env.status('UA', 8000);
+  env.state.slack.overrides = [{ code: 200, headers: {}, body: { ok: false, error: 'invalid_auth' } }];
+  env.ctx.runScheduled_(env.clock);
+  assert.equal(env.state.slack.calls.length, 1);
+  assert.deepEqual([env.reservations()[0].notifyError, env.replies()[0].notifyError],
+    ['post: invalid_auth', 'post: invalid_auth']);
+  checkSend(env.state);
+});
+
+test('30 PENDING rows with a fixed clock: all SENT in one run, 30 calls, 29 pacing sleeps', () => {
   const env = setup();
   seedReservations(env.state, pendingRows(30));
   const totals = plain(env.ctx.sendPendingNotifications_(env.clock));
   assert.deepEqual(totals, { sent: 30, failed: 0 });
   assert.ok(env.reservations().every((r) => r.notifyStatus === 'SENT' && r.notifyAttempts === 1));
   assert.equal(env.state.slack.dms.length, 30);
-  assert.equal(env.state.slack.calls.length, 60);
+  assert.equal(env.state.slack.calls.length, 30);
   assert.deepEqual(env.state.sleeps, Array(29).fill(1800));
   assert.equal(env.state.properties.SLACK_SENDER_UNTIL_MS, '0');
   checkSend(env.state);
@@ -290,7 +434,7 @@ test('30 PENDING rows with a fixed clock: all SENT in one run, 60 calls, 29 paci
 test('pacing: no sleep when each notice already takes longer than the minimum interval', () => {
   const env = setup();
   seedReservations(env.state, pendingRows(5));
-  env.state.slack.onFetch = () => { env.clock += 1000; };
+  env.state.slack.onFetch = () => { env.clock += 2000; };
   env.ctx.sendPendingNotifications_(env.clock);
   assert.deepEqual(env.state.sleeps, []);
   assert.equal(env.state.slack.dms.length, 5);
@@ -316,12 +460,12 @@ test('missing token: every PENDING row FAILED token_missing in one run, no Slack
   checkSend(env.state);
 });
 
-test('fatal invalid_auth on the first lookup fails all rows with one Slack call and no sleeps', () => {
+test('fatal invalid_auth on the first post fails all rows with one Slack call and no sleeps', () => {
   const env = setup();
   seedReservations(env.state, pendingRows(3));
   env.state.slack.overrides = [{ code: 200, headers: {}, body: { ok: false, error: 'invalid_auth' } }];
   env.ctx.sendPendingNotifications_(env.clock);
-  assert.ok(env.reservations().every((r) => r.notifyStatus === 'FAILED' && r.notifyError === 'lookup: invalid_auth'));
+  assert.ok(env.reservations().every((r) => r.notifyStatus === 'FAILED' && r.notifyError === 'post: invalid_auth'));
   assert.equal(env.state.slack.calls.length, 1);
   assert.deepEqual(env.state.sleeps, []);
   assert.equal(env.state.properties.SLACK_SENDER_UNTIL_MS, '0');
@@ -337,7 +481,7 @@ test('one in flight: exactly one SENDING row at every fetch; one hold per notice
   const seen = [];
   env.state.slack.onFetch = () => seen.push(sendingCountInSheet(env.state));
   env.ctx.sendPendingNotifications_(env.clock);
-  assert.equal(seen.length, 60);
+  assert.equal(seen.length, 30);
   assert.ok(seen.every((n) => n === 1), 'always exactly one SENDING row');
   const holds = env.state.lock.holds;
   assert.equal(holds.length, 31);
@@ -413,23 +557,22 @@ test('failure (c): record step lock busy once is retried and every row is SENT',
 test('429 on the second row: first SENT, second FAILED, third untouched; backoff blocks until it expires', () => {
   const env = setup();
   seedReservations(env.state, pendingRows(3));
-  env.state.slack.overrides = [{ default: true }, { default: true },
-    { code: 429, headers: { 'Retry-After': '30' }, body: '' }];
+  env.state.slack.overrides = [{ default: true }, { code: 429, headers: { 'Retry-After': '30' }, body: '' }];
   env.ctx.sendPendingNotifications_(env.clock);
   let res = env.byId();
   assert.equal(res.r01.notifyStatus, 'SENT');
   assert.equal(res.r02.notifyStatus, 'FAILED');
-  assert.equal(res.r02.notifyError, 'lookup: ratelimited retry_after=30s');
+  assert.equal(res.r02.notifyError, 'post: ratelimited retry_after=30s');
   assert.equal(res.r03.notifyStatus, 'PENDING');
   assert.equal(res.r03.notifyAttempts, 0);
-  assert.equal(env.state.slack.calls.length, 3);
+  assert.equal(env.state.slack.calls.length, 2);
   assert.deepEqual(env.state.sleeps, [1800], 'no sleep for the third row');
   assert.equal(env.state.properties.SLACK_RETRY_AFTER_MS, String(T + 30_000));
   assert.equal(env.state.properties.SLACK_SENDER_UNTIL_MS, '0');
 
   env.clock = T + 29_000;
   env.ctx.sendPendingNotifications_(env.clock);
-  assert.equal(env.state.slack.calls.length, 3, 'no Slack call during backoff');
+  assert.equal(env.state.slack.calls.length, 2, 'no Slack call during backoff');
 
   env.clock = T + 30_000;
   env.ctx.sendPendingNotifications_(env.clock);
@@ -530,100 +673,30 @@ test('hard stop: no new notice is claimed once SEND_HARD_STOP_MS has passed sinc
   assert.deepEqual(['r01', 'r02', 'r03', 'r04', 'r05'].map((id) => res[id].notifyStatus),
     ['SENT', 'SENT', 'SENT', 'PENDING', 'PENDING']);
   assert.equal(res.r04.notifyAttempts, 0);
-  assert.equal(env.state.slack.calls.length, 6);
+  assert.equal(env.state.slack.calls.length, 3);
   assert.equal(env.state.properties.SLACK_SENDER_UNTIL_MS, '0');
   checkSend(env.state);
 });
 
-// ---- Lock waits by source ----
+// ---- Lock waits ----
 
-test('form runs wait 2 s for processPending_ and the first step A; record steps wait 30 s', () => {
+test('scheduled runs use a 30 s wait for every lock attempt and do not sleep before processing', () => {
   const env = setup();
-  env.state.seedResponse({ id: 'a1', ms: T - 5000, email: 'a@example.com', name: 'A' });
-  env.ctx.runScheduled_(env.clock, 'form');
-  assert.deepEqual(env.state.lock.attempts.map((a) => a.timeoutMs), [2000, 2000, 30000]);
-  assert.equal(env.byId().a1.notifyStatus, 'SENT');
-  checkSend(env.state);
-});
-
-test('timer runs use a 30 s wait for every lock attempt', () => {
-  const env = setup();
-  env.state.seedResponse({ id: 'a1', ms: T - 5000, email: 'a@example.com', name: 'A' });
-  env.ctx.runScheduled_(env.clock, 'timer');
+  env.register('UA', 5000);
+  env.ctx.runScheduled_(env.clock);
   assert.deepEqual(env.state.lock.attempts.map((a) => a.timeoutMs), [30000, 30000, 30000]);
-  assert.deepEqual(env.state.sleeps, [], 'timer runs do not settle-sleep');
+  assert.deepEqual(env.state.sleeps, []);
   checkSend(env.state);
 });
 
-test('a busy lock makes a form run return quietly after two 2 s attempts', () => {
+test('a busy lock makes a scheduled run return quietly after two attempts', () => {
   const env = setup();
-  env.state.seedResponse({ id: 'a1', ms: T - 5000, email: 'a@example.com', name: 'A' });
+  env.register('UA', 5000);
   env.state.lock.busy = true;
-  env.ctx.runScheduled_(env.clock, 'form');
-  assert.deepEqual(env.state.lock.attempts, [{ timeoutMs: 2000, ok: false }, { timeoutMs: 2000, ok: false }]);
+  env.ctx.runScheduled_(env.clock);
+  assert.deepEqual(env.state.lock.attempts, [{ timeoutMs: 30000, ok: false }, { timeoutMs: 30000, ok: false }]);
   assert.equal(env.state.slack.calls.length, 0);
-  assert.equal(env.state.properties.LAST_INGEST_MS, undefined);
   env.state.lock.busy = false;
   assert.deepEqual(env.ledger(), []);
-  checkSend(env.state);
-});
-
-// ---- Ingest throttle ----
-
-function throttleEnv(lastIngestMs) {
-  const env = setup();
-  env.state.seedResponse({ id: 'a1', ms: T - 5000, email: 'a@example.com', name: 'A' });
-  if (lastIngestMs !== undefined) env.state.properties.LAST_INGEST_MS = String(lastIngestMs);
-  return env;
-}
-
-test('throttle: a form run within 30 s of the last form ingest skips the settle sleep and the ingest', () => {
-  const env = throttleEnv(T - 10_000);
-  env.ctx.runScheduled_(env.clock, 'form');
-  assert.ok(!env.state.sleeps.includes(3000));
-  assert.deepEqual(env.ledger(), []);
-  assert.deepEqual(env.state.lock.attempts, [{ timeoutMs: 2000, ok: true }]);
-  assert.equal(env.state.properties.LAST_INGEST_MS, String(T - 10_000));
-  checkSend(env.state);
-});
-
-test('throttle: a form run after 30 s sleeps, ingests, updates LAST_INGEST_MS, then sends', () => {
-  const env = throttleEnv(T - 31_000);
-  env.ctx.runScheduled_(env.clock, 'form');
-  assert.equal(env.state.sleeps.filter((s) => s === 3000).length, 1);
-  assert.deepEqual(env.ledger().map((e) => e.responseId), ['a1']);
-  assert.equal(env.state.properties.LAST_INGEST_MS, String(T));
-  assert.deepEqual(env.state.lock.attempts.map((a) => a.timeoutMs), [2000, 2000, 30000]);
-  assert.equal(env.byId().a1.notifyStatus, 'SENT');
-  checkSend(env.state);
-});
-
-test('throttle: timer runs ingest regardless and leave LAST_INGEST_MS unchanged', () => {
-  const env = throttleEnv(T - 1000);
-  env.ctx.runScheduled_(env.clock, 'timer');
-  assert.deepEqual(env.ledger().map((e) => e.responseId), ['a1']);
-  assert.equal(env.state.properties.LAST_INGEST_MS, String(T - 1000));
-  checkSend(env.state);
-});
-
-test('throttle re-check under the lock: another form run ingested after the lock-free check', () => {
-  const env = throttleEnv();
-  const orig = env.ctx.getProp_;
-  let reads = 0;
-  env.ctx.getProp_ = (k) => {
-    if (k === 'LAST_INGEST_MS') {
-      reads++;
-      return reads === 1 ? '0' : String(env.clock);
-    }
-    return orig(k);
-  };
-  const ingestWrites = [];
-  const origSet = env.ctx.setProp_;
-  env.ctx.setProp_ = (k, v) => { if (k === 'LAST_INGEST_MS') ingestWrites.push(v); return origSet(k, v); };
-  env.ctx.runScheduled_(env.clock, 'form');
-  assert.equal(env.state.sleeps.filter((s) => s === 3000).length, 1);
-  assert.deepEqual(env.state.lock.attempts[0], { timeoutMs: 2000, ok: true });
-  assert.deepEqual(env.ledger(), []);
-  assert.deepEqual(ingestWrites, []);
   checkSend(env.state);
 });

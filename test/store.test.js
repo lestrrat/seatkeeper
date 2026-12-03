@@ -13,8 +13,9 @@ const LOG_HEADERS = SeatCore.COLUMNS.Log.map((c) => c.header);
 
 function reservation(id, i, extra) {
   return {
-    reservationId: id, email: id + '@example.com', name: 'Name ' + id, status: 'CONFIRMED', submittedMs: T0 + i,
-    createdMs: T0, confirmedMs: T0, cancelledMs: null, cancelledBy: '', checkedInMs: null, checkedInBy: '',
+    reservationId: id, slackUser: 'U' + id, name: 'Name ' + id, status: 'CONFIRMED', submittedMs: T0 + i,
+    createdMs: T0, confirmedMs: T0, cancelledMs: null, cancelledBy: '', cancelRequestId: '', checkedInMs: null,
+    checkedInBy: '',
     notifyKind: 'CONFIRMED', notifyStatus: 'SENT', notifyAttempts: 1, notifyClaimedMs: null,
     notifyLastAttemptMs: T0, notifyError: '', ...extra,
   };
@@ -55,9 +56,9 @@ function seedReservations(state, header, records, extrasFor) {
 test('getProp_/setProp_ use Script Properties; openSpreadsheet_ requires setup', () => {
   const { ctx, state } = setup();
   assert.equal(ctx.getProp_('NOPE'), null);
-  ctx.setProp_('LAST_INGEST_MS', 5);
-  assert.equal(state.properties.LAST_INGEST_MS, '5');
-  assert.equal(ctx.getProp_('LAST_INGEST_MS'), '5');
+  ctx.setProp_('SLACK_RETRY_AFTER_MS', 5);
+  assert.equal(state.properties.SLACK_RETRY_AFTER_MS, '5');
+  assert.equal(ctx.getProp_('SLACK_RETRY_AFTER_MS'), '5');
   delete state.properties.SPREADSHEET_ID;
   assert.throws(() => ctx.openSpreadsheet_(), { message: 'Seatkeeper is not set up. Run setup.' });
 });
@@ -238,8 +239,8 @@ test('a missing header or tab throws the setup error', () => {
   assert.throws(() => ctx.readTable_(ss, 'Reservations'),
     { message: 'Sheet "Reservations" is missing columns: status, notify_error. Run setup.' });
   state.spreadsheets[state.properties.SPREADSHEET_ID].sheets =
-    state.spreadsheets[state.properties.SPREADSHEET_ID].sheets.filter((s) => s.name !== 'Staff');
-  assert.throws(() => ctx.readTable_(ss, 'Staff'), { message: 'Sheet "Staff" is missing columns: email, role, note. Run setup.' });
+    state.spreadsheets[state.properties.SPREADSHEET_ID].sheets.filter((s) => s.name !== 'Replies');
+  assert.throws(() => ctx.readTable_(ss, 'Replies'), /^Error: Sheet "Replies" is missing columns: request_id, slack_user,/);
   assert.deepEqual(plain(ctx.readTable_(ss, 'Log').records), []);
   assert.equal(LOG_HEADERS.length, 5);
 });
@@ -256,22 +257,30 @@ test('readConfig_ parses display values, so a date cell stays as displayed text'
   assert.throws(() => ctx.readConfig_(ss), /^Error: Config: /);
 });
 
-test('readStaff_ parses the Staff tab', () => {
-  const { ctx, ss } = setup();
-  assert.deepEqual(plain(ctx.readStaff_(ss)), { staff: ['staff@example.com'], organizers: ['org@example.com'] });
+test('readRequests_ snapshots connector rows with their real row numbers and writes nothing', () => {
+  const { ctx, state, ss } = setup();
+  state.appendRequest('registration', ['<@UA1>', 'Dec 3, 2026, 3:10:42 AM', ' Ada ', 'extra']);
+  state.appendRequest('registration', ['', '', '']);
+  state.appendRequest('registration', ['@someone', new Date(T0), 'Bob']);
+  state.appendRequest('status', ['<@UA1>', '']);
+  const regs = plain(ctx.readRequests_(ss, 'registration'));
+  assert.deepEqual(regs.map((r) => [r.id, r.slackUser, r.name, r.error]), [
+    ['registration:000000000002', 'UA1', 'Ada', ''],
+    ['registration:000000000004', '', 'Bob', 'slack_user is not a member ID'],
+  ]);
+  assert.equal(regs[0].submittedMs, Date.UTC(2026, 11, 3, 3, 10, 42));
+  assert.equal(regs[1].submittedMs, T0);
+  assert.deepEqual(plain(ctx.readRequests_(ss, 'status')).map((r) => [r.id, r.error]),
+    [['status:000000000002', 'started_at is not a recognised time']]);
+  assert.deepEqual(state.lock.attempts, []);
 });
 
-test('readFormResponses_ maps id, time, email, and name, with empty name when the name item is missing', () => {
-  const { ctx, state } = setup();
-  state.seedResponse({ id: 'resp-1', ms: T0 + 1234, email: 'a@example.com', name: 'Ada' });
-  state.seedResponse({ id: 'resp-2', ms: T0 + 2000, email: 'b@example.com' });
-  state.seedResponse({ id: 'resp-3', ms: T0 + 3000, email: 'c@example.com', name: 'Other answer', itemId: 9999 });
-  const out = ctx.readFormResponses_();
-  assert.deepEqual(JSON.parse(JSON.stringify(out)), [
-    { responseId: 'resp-1', submittedMs: T0 + 1234, email: 'a@example.com', name: 'Ada' },
-    { responseId: 'resp-2', submittedMs: T0 + 2000, email: 'b@example.com', name: '' },
-    { responseId: 'resp-3', submittedMs: T0 + 3000, email: 'c@example.com', name: '' },
-  ]);
-  delete state.properties.FORM_ID;
-  assert.throws(() => ctx.readFormResponses_(), { message: 'Seatkeeper is not set up. Run setup.' });
+test('readRequests_ rejects a missing tab or unexpected headers', () => {
+  const { ctx, state, ss } = setup();
+  const message = 'Sheet "Registration requests" must start with columns: slack_user, started_at, name.';
+  state.seedSheet('Registration requests', [['name', 'slack_user', 'started_at']]);
+  assert.throws(() => ctx.readRequests_(ss, 'registration'), { message });
+  const model = state.spreadsheets[state.properties.SPREADSHEET_ID];
+  model.sheets = model.sheets.filter((s) => s.name !== 'Registration requests');
+  assert.throws(() => ctx.readRequests_(ss, 'registration'), { message });
 });

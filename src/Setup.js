@@ -1,6 +1,6 @@
 /**
- * Setup: idempotent creation of tabs, headers, defaults, protections, the Form, and triggers. setup() in Entry.js
- * applies the owner guard first. Setup never reads, writes, or logs SLACK_BOT_TOKEN.
+ * Setup: idempotent creation of tabs, headers, defaults, protections, and the timer. setup() in Entry.js applies the
+ * owner guard first. Setup never reads, writes, or logs SLACK_BOT_TOKEN.
  */
 
 var CONFIG_DEFAULTS_ = [
@@ -10,13 +10,7 @@ var CONFIG_DEFAULTS_ = [
   ['capacity', '10']
 ];
 
-var FORM_DESCRIPTION_TAIL_ = 'Submitting this form does not guarantee a seat. You will get a Slack message from the ' +
-  'Seatkeeper app. Only a confirmation message guarantees admission.';
-
-var FORM_CONFIRMATION_ = 'Thanks, we received your registration. You will get a Slack message saying whether you ' +
-  'have a seat or are on the waitlist. Only a confirmation message guarantees admission.';
-
-var SETUP_TRIGGER_HANDLERS_ = ['onFormSubmitTrigger', 'onTimerTrigger'];
+var SETUP_TRIGGER_HANDLERS_ = ['onTimerTrigger'];
 
 function setupImpl_() {
   // 1. Spreadsheet.
@@ -25,28 +19,43 @@ function setupImpl_() {
   setProp_('SPREADSHEET_ID', ss.getId());
   var owner = SeatCore.normalizeEmail(getProp_('OWNER_EMAIL'));
 
-  // 2-5. Sheet structure and defaults, under the lock.
+  // 2. The connector writes start times in UTC, so a time cell that Sheets converts to a date reads correctly.
+  ss.setSpreadsheetTimeZone('Etc/UTC');
+
+  // 3. Sheet structure and defaults, under the lock.
   withScriptLock_(LOCK_MS_.TRIGGER, function () {
-    var tabs = [SeatCore.TABS.CONFIG, SeatCore.TABS.RESERVATIONS, SeatCore.TABS.RESPONSES, SeatCore.TABS.STAFF,
+    var tabs = [SeatCore.TABS.CONFIG, SeatCore.TABS.RESERVATIONS, SeatCore.TABS.REQUESTS, SeatCore.TABS.REPLIES,
       SeatCore.TABS.LOG];
     for (var i = 0; i < tabs.length; i++) ensureTab_(ss, tabs[i]);
+    ensureIntakeTab_(ss, SeatCore.KIND.REGISTRATION);
+    ensureIntakeTab_(ss, SeatCore.KIND.CANCEL);
+    ensureIntakeTab_(ss, SeatCore.KIND.STATUS);
     ensureConfigDefaults_(ss);
-    ensureOwnerStaff_(ss, owner);
     ensureProtections_(ss);
-    ensureFailedHighlight_(ss);
+    ensureFailedHighlight_(ss, SeatCore.TABS.RESERVATIONS);
+    ensureFailedHighlight_(ss, SeatCore.TABS.REPLIES);
   });
 
-  // 6-7. Form and triggers, outside the lock. Config is read after step 3 added any missing keys.
-  var config = readConfig_(ss);
-  var form = ensureForm_(config);
-  ensureTriggers_(form.getId());
+  // 4. Timer.
+  ensureTriggers_();
 
-  // 8. Log and return URLs.
+  // 5. Log and return the URL.
   withScriptLock_(LOCK_MS_.TRIGGER, function () {
     appendLog_(ss, owner || 'system', [{ action: 'SETUP', reservationId: '', detail: '' }], nowMs_());
   });
-  var url = form.getPublishedUrl();
-  return { formUrl: url, shortFormUrl: form.shortenFormUrl(url), sheetUrl: ss.getUrl() };
+  return { sheetUrl: ss.getUrl() };
+}
+
+// Creates a connector tab with its header row only. No formatting: Slack appends after the last formatted cell. An
+// existing tab with content is checked, never changed.
+function ensureIntakeTab_(ss, kind) {
+  var intake = SeatCore.INTAKE[kind];
+  var sheet = ss.getSheetByName(intake.tab) || ss.insertSheet(intake.tab);
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, intake.headers.length).setValues([intake.headers.slice()]);
+    return;
+  }
+  readRequests_(ss, kind);
 }
 
 function headerIndex_(headerRow, header) {
@@ -98,17 +107,8 @@ function ensureConfigDefaults_(ss) {
   appendRecords_(ss, SeatCore.TABS.CONFIG, add);
 }
 
-function ensureOwnerStaff_(ss, owner) {
-  if (!owner) return;
-  var records = readTable_(ss, SeatCore.TABS.STAFF).records;
-  for (var i = 0; i < records.length; i++) {
-    if (SeatCore.normalizeEmail(records[i].email) === owner) return;
-  }
-  appendRecords_(ss, SeatCore.TABS.STAFF, [{ email: owner, role: SeatCore.ROLE.ORGANIZER, note: 'owner' }]);
-}
-
 function ensureProtections_(ss) {
-  var tabs = [SeatCore.TABS.RESERVATIONS, SeatCore.TABS.RESPONSES, SeatCore.TABS.LOG];
+  var tabs = [SeatCore.TABS.RESERVATIONS, SeatCore.TABS.REQUESTS, SeatCore.TABS.REPLIES, SeatCore.TABS.LOG];
   for (var i = 0; i < tabs.length; i++) {
     var sheet = ss.getSheetByName(tabs[i]);
     if (sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET).length === 0) {
@@ -117,8 +117,8 @@ function ensureProtections_(ss) {
   }
 }
 
-function ensureFailedHighlight_(ss) {
-  var sheet = ss.getSheetByName(SeatCore.TABS.RESERVATIONS);
+function ensureFailedHighlight_(ss, tabName) {
+  var sheet = ss.getSheetByName(tabName);
   var rules = sheet.getConditionalFormatRules();
   for (var i = 0; i < rules.length; i++) {
     var cond = rules[i].getBooleanCondition();
@@ -139,49 +139,10 @@ function ensureFailedHighlight_(ss) {
   sheet.setConditionalFormatRules(rules.concat([rule]));
 }
 
-function ensureForm_(config) {
-  var form = null;
-  var formId = getProp_('FORM_ID');
-  if (formId) {
-    try {
-      form = FormApp.openById(formId);
-    } catch (e) {
-      form = null;
-    }
-  }
-  if (form === null) {
-    form = FormApp.create(config.eventName);
-    var item = form.addTextItem().setTitle('Full name').setRequired(true);
-    setProp_('FORM_ID', form.getId());
-    setProp_('NAME_ITEM_ID', String(item.getId()));
-  }
-  var nameItemId = getProp_('NAME_ITEM_ID');
-  var found = form.getItems().some(function (i) { return String(i.getId()) === nameItemId; });
-  if (!found) {
-    throw new Error('The Form has no item with NAME_ITEM_ID ' + nameItemId + '. Restore the "Full name" question ' +
-      'or clear FORM_ID and NAME_ITEM_ID in Script properties, then run setup again.');
-  }
-  form.setTitle(config.eventName);
-  form.setDescription('Date: ' + config.eventDate + '\nVenue: ' + config.eventVenue + '\n\n' + FORM_DESCRIPTION_TAIL_);
-  form.setRequireLogin(true);
-  if (typeof form.setEmailCollectionType === 'function') {
-    form.setEmailCollectionType(FormApp.EmailCollectionType.VERIFIED);
-  } else {
-    form.setCollectEmail(true);
-  }
-  form.setAllowResponseEdits(false);
-  form.setLimitOneResponsePerUser(false);
-  form.setShowLinkToRespondAgain(false);
-  form.setPublishingSummary(false);
-  form.setConfirmationMessage(FORM_CONFIRMATION_);
-  return form;
-}
-
-function ensureTriggers_(formId) {
+function ensureTriggers_() {
   var triggers = ScriptApp.getProjectTriggers();
   for (var i = 0; i < triggers.length; i++) {
     if (SETUP_TRIGGER_HANDLERS_.indexOf(triggers[i].getHandlerFunction()) !== -1) ScriptApp.deleteTrigger(triggers[i]);
   }
-  ScriptApp.newTrigger('onFormSubmitTrigger').forForm(formId).onFormSubmit().create();
   ScriptApp.newTrigger('onTimerTrigger').timeBased().everyMinutes(5).create();
 }

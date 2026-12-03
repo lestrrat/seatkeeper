@@ -14,7 +14,6 @@ function getSlackToken_() {
 }
 
 function slackStepFor_(method) {
-  if (method === 'users.lookupByEmail') return 'lookup';
   if (method === 'chat.postMessage') return 'post';
   if (method === 'auth.test') return 'auth';
   return method;
@@ -39,11 +38,8 @@ function slackCall_(method, params, token) {
   return result;
 }
 
-function sendSlackDm_(token, email, text) {
-  var lookup = slackCall_('users.lookupByEmail', { email: email }, token);
-  if (!lookup.ok) return lookup;
-  var userId = lookup.data && lookup.data.user && lookup.data.user.id;
-  if (!userId) return { ok: false, error: SeatCore.redactSecret('lookup: bad_response', token) };
+// Posting to a member ID opens the app's DM with that member.
+function sendSlackDm_(token, userId, text) {
   return slackCall_('chat.postMessage', {
     channel: userId,
     text: text,

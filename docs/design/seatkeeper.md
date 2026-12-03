@@ -1,5 +1,8 @@
 # Design: Seatkeeper v1
 
+This document describes the earlier Google Form version. The current design is
+[seatkeeper-slack-workflows.md](seatkeeper-slack-workflows.md), which says which rules here still apply.
+
 Source of truth for requirements: `/home/lestrrat/dev/src/github.com/lestrrat/seatkeeper/.tmp/brief.md` (main
 checkout, untracked), as amended by the owner's scope change: attendee notices go out as **Slack DMs from a Slack app
 bot, not email**, and the brief's "no custom Slack app" rule is lifted. This doc wins on design choices; the brief
