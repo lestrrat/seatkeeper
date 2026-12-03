@@ -13,25 +13,7 @@ The design is in `docs/design/seatkeeper-slack-workflows.md`. The runbook for re
 
 ## How it works
 
-```mermaid
-flowchart TD
-    A[Attendee runs a Slack workflow] --> B[Slack appends a row to a request tab]
-    B --> C[5-minute timer starts a run]
-    C --> D[Under the script lock: read rows not yet in the ledger]
-    D --> E{Request kind}
-    E -- registration --> F{Seat free?}
-    F -- yes --> G[Save CONFIRMED]
-    F -- no --> H[Save WAITLISTED]
-    E -- cancellation --> N[Save CANCELLED, promote the oldest waitlisted]
-    E -- status --> I[Save a reply for that user]
-    N --> J
-    G --> J[Outside the lock: send one DM at a time]
-    H --> J
-    I --> J
-    J --> K{Delivered?}
-    K -- yes --> L[Record SENT]
-    K -- no --> M[Record FAILED, cell turns red]
-```
+[`docs/workflow.md`](docs/workflow.md) has diagrams of registration, cancellation, messages, and check-in.
 
 ## Deployment
 
@@ -80,8 +62,8 @@ registrations wait unprocessed until you fix the value. Nothing is lost.
 - **After the event:** remove the staff links and
   [close the check-in page](docs/HOWTO.md#close-the-check-in-page).
 - **Check-in and cancellation from the Sheet:** select one row in `Reservations` and run Seatkeeper → Check in
-  selected reservation or Cancel selected reservation. Cancelling a confirmed attendee promotes the oldest waitlisted one. Checked-in
-  attendees cannot be cancelled.
+  selected reservation or Cancel selected reservation. Cancelling a confirmed attendee promotes the oldest
+  waitlisted one. Checked-in attendees cannot be cancelled.
 - **Message timing:** the timer runs every 5 minutes. A large burst takes longer, at about one message every 2 seconds.
 - **Rejected requests:** a request row that cannot be read gets a `REJECTED` row in `Requests` and `Log`, and no
   message.
